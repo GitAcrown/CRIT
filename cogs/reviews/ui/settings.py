@@ -13,10 +13,9 @@ from ..constants import (
     MAX_COMMENT_MAX,
     MIN_COMMENT_MAX,
 )
-from ..emojis import ALBUM, BOOK, GAME, MOVIE, MUSIC, STAR, TV, XP
+from ..emojis import ALBUM, BOOK, GAME, MOVIE, MUSIC, SHELF, STAR, TV, XP
 from ..formatting import (
     announce_route_label,
-    format_stars,
     select_emoji,
     type_emoji,
     type_label,
@@ -288,70 +287,40 @@ class HelpView(ReviewsLayout):
         )
         noter = (
             f"### {STAR} Comment noter\n"
-            "1. Lance `/search` avec un titre (année bienvenue). Dès 2 lettres, "
-            "des suggestions apparaissent. Tu peux déjà passer une **note** "
-            "et un **commentaire**.\n"
-            "2. S'il y a plusieurs résultats, choisis l'œuvre dans le menu.\n"
-            "3. Clique **Noter** : un formulaire demande la note "
-            f"({format_stars(0)} 0 → {format_stars(10)} 10, entier), "
-            "un commentaire optionnel, la date (vu, joué, écouté ou lu), "
-            "une case **En cours** qui remplace cette date "
-            "(série, saison, album, livre ou jeu), "
-            "et une case **Spoiler** pour masquer le commentaire en public.\n"
-            "4. Sur une série, le menu choisit la série complète ou une saison. "
-            "Chacune a sa propre note.\n"
-            "5. **Signet** l'ajoute à tes signets — il disparaît dès que tu notes. "
-            "**Liste** l'ajoute à une liste commune, sans quitter la fiche.\n"
-            "6. Si tu as déjà donné la note dans `/search` et que tu n'avais pas encore "
-            "noté cette œuvre, **Noter** l'enregistre tout de suite.\n"
-            "\n"
-            "Une seule note par œuvre et par membre. Sur une fiche publiée dans le salon, "
-            "**Noter** ouvre directement ton formulaire, le signet et la liste agissent pour toi, "
-            "**Critiques** te montre les avis du serveur : "
-            "personne d'autre ne voit tes actions.\n"
-            "-# Exemples · `Dune 2021`  ·  `film:Dune`  ·  `jeu:Hades`  ·  "
-            "`album:Blonde`  ·  `bd:Blacksad`  ·  `manga:Berserk`  ·  une URL TMDB, Steam, Spotify ou IMDb"
+            "1. Lance `/search` avec un titre : des suggestions apparaissent dès 2 lettres. "
+            "Tu peux déjà y donner ta **note** et ton **commentaire**.\n"
+            "2. Choisis l'œuvre s'il y a plusieurs résultats, et la saison si c'est une série "
+            "(chacune a sa propre note).\n"
+            "3. Clique **Noter** : note de 0 à 10, commentaire, date, **En cours** si tu n'as pas fini, "
+            "**Spoiler** pour masquer ton commentaire aux autres.\n"
+            f"Pour plus tard : {SHELF} range l'œuvre dans tes signets ou une liste.\n"
+            "-# Exemples · `Dune 2021`  ·  `jeu:Hades`  ·  `bd:Blacksad`  ·  `manga:Berserk`  ·  une URL TMDB, Steam ou IMDb"
         )
         commandes = (
             "### Commandes\n"
-            "`/search` — catalogues (TMDB, Steam, Spotify, Google Books, Open Library, AniList) : fiche, noter ou signet\n"
-            "`/stream` — lives en cours et streams planifiés : voir, s'intéresser, lier ou planifier\n"
-            "`/carnet` — page d'un membre : profil, journal, signets, affinités "
-            "(ou clic droit sur un membre → **Voir le carnet**), CRIT Wrapped en décembre et janvier\n"
-            "`/explore` — catalogue du serveur (récentes, meilleures, pires) et pour toi\n"
-            "`/listes` — listes communes (autocomplete pour ouvrir une liste)\n"
-            "`/quetes` — 3 quêtes par semaine, ta série, la quête du mois, ton titre et tes skins d'étoiles\n"
-            "`/reglages` — tes préférences (recherche, date, annonces, listes, stream)\n"
-            "`/importer` — importe tes notes et ta watchlist Letterboxd ou IMDb\n"
+            "`/search` — chercher une œuvre, la noter ou la ranger\n"
+            "`/carnet` — page d'un membre : profil, journal, signets, affinités, "
+            "et **CRIT Wrapped** en décembre et janvier\n"
+            "`/explore` — tout ce que le serveur a noté, et des idées pour toi\n"
+            "`/listes` — listes communes ; leur créateur choisit qui peut les modifier\n"
+            "`/stream` — lives en cours et streams planifiés ; lie le tien ou planifies-en un\n"
+            "`/quetes` — 3 quêtes par semaine, la quête du mois, ton titre et tes skins d'étoiles\n"
+            "`/reglages` — tes préférences\n"
+            "`/importer` — tes notes et ta watchlist Letterboxd ou IMDb\n"
             "`/exporter` — tes films vers Letterboxd, ou tout ton carnet en CSV\n"
-            "`/config` — salons d'annonces (par type) et longueur des commentaires "
-            "*(Gérer le serveur)*\n"
-            "`/help` — cette aide"
+            "`/config` — salons d'annonces et longueur des commentaires *(Gérer le serveur)*"
         )
         extras = (
-            f"### {XP} Autour des notes\n"
+            f"### {XP} Bon à savoir\n"
             f"{MOVIE} Films  ·  {TV} Séries  ·  {GAME} Jeux  ·  {ALBUM} Albums  ·  {MUSIC} Morceaux  ·  {BOOK} Livres\n"
-            "Le journal de `/carnet` se filtre par type, par œuvres en cours, et se trie (récentes, meilleures, pires). "
-            "Ton commentaire spoiler reste lisible dans ton journal, pas en public. "
-            "Les `/listes` sont partagées : le créateur décide qui peut les éditer "
-            "(lui seul, des membres, ou tout le serveur). "
-            "`/config` peut poster les notes dans un salon différent selon le type. "
-            "`/stream` affiche les œuvres liées aux Go Live en cours "
-            "(y compris ceux des autres), les streams planifiés, et permet d'y lier le tien "
-            "ou d'en planifier un. "
-            "Tout s'ouvre dans le même message : choisir une œuvre affiche sa fiche, la flèche **←** en haut ramène où tu étais. "
-            "**Au hasard** tire une œuvre dans tes signets, une liste ou le catalogue. "
-            "Tes défauts (date, listes, recherche, annonces, signets notés, rappel et statut vocal) "
-            "se règlent dans `/reglages`. "
-            "Dans `/quetes` : finis tes 3 quêtes pour valider la semaine et faire grandir ta série "
-            "(une quête pas finie continue, une relance par semaine). "
-            "Chaque mois a sa quête thématique répétable et son skin de saison, gagné en validant 2 semaines. "
-            "En octobre, noter un film ou une série d'horreur débloque les citrouilles, qui restent équipables ensuite. "
-            "Colle seul dans un message un lien TMDB, IMDb, Letterboxd, Steam, Spotify, Open Library, Google Books ou AniList : "
-            "si l'œuvre a déjà été notée ici, CRIT répond avec la fiche. "
-            "Sinon, ou dans une phrase, clic droit sur le message → **Ouvrir la fiche**. "
-            "Tes notes, ton XP et tes signets te suivent sur tous les serveurs où est CRIT.\n"
-            "-# Chaque note rapporte de l'XP (avec plafond quotidien)"
+            "- Tes notes, ton XP et tes signets te suivent sur tous les serveurs où est CRIT.\n"
+            "- Sur une fiche publiée dans le salon, les boutons agissent pour toi : personne d'autre ne voit tes actions.\n"
+            "- La flèche **←** en haut d'un menu ramène où tu étais.\n"
+            "- Un lien d'œuvre envoyé seul affiche sa fiche si elle a déjà été notée ici. "
+            "Sinon : clic droit sur le message → **Ouvrir la fiche**.\n"
+            "- Clic droit sur un membre → **Voir le carnet**.\n"
+            "- Finir tes 3 quêtes valide ta semaine ; 2 semaines validées dans le mois donnent son skin de saison.\n"
+            "- Chaque note rapporte de l'XP, avec un plafond par jour."
         )
         self.set_layout(
             [
