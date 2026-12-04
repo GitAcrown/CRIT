@@ -823,6 +823,17 @@ class StorageMixin(QuestMixin):
         rows = await self.db.fetchall(sql + " ORDER BY r.updated_at DESC", *args)
         return [(hit_from_row(row), row) for row in rows]
 
+    async def load_wrapped_rows(self, guild: discord.Guild, user_id: int) -> list[Any]:
+        """Critiques du membre et de tous les membres du serveur ; `on_server` distingue ces derniers."""
+        return await self.db.fetchall(
+            f"""SELECT r.*, {MEDIA_COLUMNS}, gm.user_id IS NOT NULL AS on_server
+                FROM reviews r JOIN media m ON m.id = r.media_id
+                LEFT JOIN members gm ON gm.user_id = r.user_id AND gm.guild_id = ?
+                WHERE gm.user_id IS NOT NULL OR r.user_id = ?""",
+            guild.id,
+            user_id,
+        )
+
     async def load_catalog(
         self,
         guild: discord.Guild,

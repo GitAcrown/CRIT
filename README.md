@@ -16,7 +16,7 @@ Un message qui n'est qu'un lien TMDB, IMDb, Letterboxd, Steam, Spotify ou Open L
 
 - `/search` — catalogues externes : fiche, noter, signet ou liste (autocomplete dès 2 lettres)
 - `/stream` — lives en cours (fiches liées) ; lie le tien ou planifie un stream
-- `/carnet` — page d'un membre : profil, journal, signets et affinités (aussi via clic droit → Voir le carnet)
+- `/carnet` — page d'un membre : profil, journal, signets et affinités (aussi via clic droit → Voir le carnet). En décembre et janvier, un onglet de plus ouvre le **CRIT Wrapped** : la rétrospective de l'année, du membre et du serveur, à partager dans le salon
 - `/explore` — feuillette ce que le serveur a déjà noté : récentes, catalogue, top et pour toi
 - `/listes` — listes communes : titre, description, droits d'édition (autocomplete pour ouvrir une liste)
 - `/reglages` — tes préférences (recherche, date, annonces, listes, stream) et l'apparence de tes étoiles, communes à tous les serveurs
@@ -37,8 +37,9 @@ Commandes propriétaire (préfixe `&`) : `ping`, `restart`, `update` (git pull +
 - `storage.py` / `live.py` — accès aux données et suivi des lives (mixins du cog)
 - `database.py` — schéma de `data/carnet.db` et fusion des anciennes bases par serveur
 - `providers.py` — catalogues externes ; `links.py` — reconnaissance des liens
+- `wrapped.py` — calculs du CRIT Wrapped (une note importée ne compte que si l'œuvre a été vue dans l'année)
 - `constants.py`, `formatting.py`, `prefs.py`, `progress.py`, `streaming.py` — briques sans Discord
-- `ui/` — les menus : `base` (socle, onglets, Retour), `fiche` (rendu et messages publics), `session` (fiche privée unique), `actions` (ses boutons), `navigation` (clics sur les messages publics), `streams`, `profile`, `preferences`, `lists`, `server`, `settings` (config et aide)
+- `ui/` — les menus : `base` (socle, onglets, Retour), `fiche` (rendu et messages publics), `session` (fiche privée unique), `actions` (ses boutons), `navigation` (clics sur les messages publics), `streams`, `profile`, `wrapped`, `preferences`, `lists`, `server`, `settings` (config et aide)
 
 Au premier démarrage, les anciennes bases `data/guild_<id>.db` sont fusionnées dans `data/carnet.db` puis rangées dans `data/legacy/` (jamais supprimées). Une même œuvre notée sur deux serveurs garde la note la plus récente ; l'XP des serveurs s'additionne.
 

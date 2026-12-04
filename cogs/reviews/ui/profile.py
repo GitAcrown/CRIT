@@ -24,7 +24,6 @@ from ..formatting import (
     row_spoiler,
     select_emoji,
     titled,
-    type_emoji,
     type_label,
     user_display,
 )
@@ -36,6 +35,7 @@ from ..progress import (
     level_title_label,
 )
 from ..providers import MediaHit
+from ..wrapped import wrapped_year
 from .actions import share_button_kwargs
 from .base import (
     apply_view,
@@ -47,8 +47,9 @@ from .base import (
     sep_wide,
     TabButton,
 )
-from .fiche import section_with_thumbnail
+from .fiche import section_with_thumbnail, works_gallery
 from .session import OpenFicheSelect, RandomFicheButton
+from .wrapped import WrappedButton
 
 if TYPE_CHECKING:
     from ..reviews import Reviews
@@ -57,16 +58,6 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Sélections partagées (profil / explorateur)
 # ---------------------------------------------------------------------------
-
-
-def _type_tile(media_type: str) -> str | None:
-    """Image de l'émoji du type (livre, film…) : tuile de secours pour une œuvre sans couverture."""
-    tag = type_emoji(media_type)
-    try:
-        emoji = discord.PartialEmoji.from_str(tag)
-    except Exception:
-        return None
-    return f"{emoji.url}?size=256" if emoji.id else None
 
 
 SORT_OPTIONS = (
@@ -513,6 +504,9 @@ class ProfileView(ReviewsLayout):
             TabButton(self, "signets", str(len(self.watchlist_entries)), emoji=BOOKMARK_ON),
             TabButton(self, "affinites", str(len(self.affinities)), emoji=AFFINITY),
         ]
+        year = wrapped_year()
+        if year is not None:
+            tabs.append(WrappedButton(self, year))
         return discord.ui.ActionRow(*tabs)
 
     def _assemble(
@@ -573,10 +567,8 @@ class ProfileView(ReviewsLayout):
         if graph:
             content.append(discord.ui.TextDisplay(graph))
         picks, chosen = self.favorites()
-        # Sans couverture (livres surtout) : l'icône du type en tuile, le titre en légende.
-        shown = [(hit, row, hit.poster_url or _type_tile(hit.media_type)) for hit, row in picks]
-        shown = [(hit, row, image) for hit, row, image in shown if image]
-        if shown or (editable and chosen):
+        gallery = works_gallery([(hit, float(row["rating"])) for hit, row in picks])
+        if gallery is not None or (editable and chosen):
             if content:
                 content.append(sep_wide())
             title = "### Favoris" if chosen else "### Mieux notées"
@@ -584,14 +576,8 @@ class ProfileView(ReviewsLayout):
                 content.append(discord.ui.Section(title, accessory=EditFavoritesButton(self)))
             else:
                 content.append(discord.ui.TextDisplay(title))
-            if shown:
-                content.append(discord.ui.MediaGallery(*[
-                    discord.MediaGalleryItem(
-                        image,
-                        description=pretty.shorten_text(f"{hit.title} · {format_score(float(row['rating']))}", 250),
-                    )
-                    for hit, row, image in shown
-                ]))
+            if gallery is not None:
+                content.append(gallery)
         return content
 
     def _journal_layout(self) -> tuple[list[discord.ui.Item], list[discord.ui.ActionRow], list[discord.ui.ActionRow]]:

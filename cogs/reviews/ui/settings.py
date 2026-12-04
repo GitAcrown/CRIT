@@ -317,7 +317,7 @@ class HelpView(ReviewsLayout):
             "`/search` — catalogues (TMDB, Steam, Spotify, Google Books, Open Library, AniList) : fiche, noter ou signet\n"
             "`/stream` — lives en cours et streams planifiés : voir, s'intéresser, lier ou planifier\n"
             "`/carnet` — page d'un membre : profil, journal, signets, affinités "
-            "(ou clic droit sur un membre → **Voir le carnet**)\n"
+            "(ou clic droit sur un membre → **Voir le carnet**), CRIT Wrapped en décembre et janvier\n"
             "`/explore` — catalogue du serveur (récentes, meilleures, pires) et pour toi\n"
             "`/listes` — listes communes (autocomplete pour ouvrir une liste)\n"
             "`/quetes` — 3 quêtes par semaine, ta série, la quête du mois, ton titre et tes skins d'étoiles\n"

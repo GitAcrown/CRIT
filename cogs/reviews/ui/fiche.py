@@ -76,6 +76,29 @@ def section_with_thumbnail(text: str, url: str | None) -> discord.ui.Item:
         return body
 
 
+def _type_tile(media_type: str) -> str | None:
+    """Image de l'émoji du type (livre, film…) : tuile de secours pour une œuvre sans couverture."""
+    tag = type_emoji(media_type)
+    try:
+        emoji = discord.PartialEmoji.from_str(tag)
+    except Exception:
+        return None
+    return f"{emoji.url}?size=256" if emoji.id else None
+
+
+def works_gallery(picks: list[tuple[MediaHit, float]]) -> discord.ui.MediaGallery | None:
+    """Galerie de couvertures, titre et note en légende. Sans couverture (livres surtout) : l'icône du type."""
+    shown = [(hit, rating, hit.poster_url or _type_tile(hit.media_type)) for hit, rating in picks]
+    items = [
+        discord.MediaGalleryItem(
+            image, description=pretty.shorten_text(f"{hit.title} · {format_score(rating)}", 250),
+        )
+        for hit, rating, image in shown
+        if image
+    ]
+    return discord.ui.MediaGallery(*items) if items else None
+
+
 def chunk_text_displays(lines: list[str], *, limit: int = TEXT_DISPLAY_MAX) -> list[discord.ui.TextDisplay]:
     """Regroupe des lignes en TextDisplay sans dépasser la limite Discord."""
     chunks: list[str] = []
