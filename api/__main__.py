@@ -1,6 +1,6 @@
 """`python -m api` lance l'API ; `python -m api jeton …` gère les jetons d'accès.
 
-  python -m api                                  serveur (CRIT_API_HOTE:CRIT_API_PORT, 127.0.0.1:8800)
+  python -m api                                  serveur (CRIT_API_HOTE:CRIT_API_PORT, 127.0.0.1:8810)
   python -m api jeton creer --service bot        clé de service (accès complet)
   python -m api jeton creer --membre ID Iocast   jeton d'un membre
   python -m api jeton lister
@@ -76,7 +76,7 @@ def main() -> None:
     uvicorn.run(
         "api.app:app",
         host=os.environ.get("CRIT_API_HOTE", "127.0.0.1"),
-        port=int(os.environ.get("CRIT_API_PORT", "8800")),
+        port=int(os.environ.get("CRIT_API_PORT", "8810")),
         proxy_headers=True,
         forwarded_allow_ips="127.0.0.1",
         access_log=False,
