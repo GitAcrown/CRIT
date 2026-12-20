@@ -142,6 +142,10 @@ class SaisieNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     note: int = Field(strict=True, ge=0, le=10)
+    annoncer: bool = Field(
+        False, strict=True,
+        description="Annonce la note sur Discord, comme une note donnée depuis le bot (si elle change)",
+    )
 
 
 class DemandeAppairage(BaseModel):

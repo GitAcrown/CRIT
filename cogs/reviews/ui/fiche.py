@@ -758,7 +758,9 @@ def build_announce_view(
     wid: str | None = None,
     live: bool = False,
     skin: StarSkin | str | None = None,
+    via: str = "",
 ) -> discord.ui.LayoutView:
+    """`via` : application qui a écrit la note (« IOCAST »), vide pour une note donnée sur Discord."""
     view = discord.ui.LayoutView(timeout=None)
     container = discord.ui.Container()
     verb = "a mis à jour sa note" if updated else "a noté"
@@ -778,9 +780,19 @@ def build_announce_view(
         container.add_item(discord.ui.TextDisplay(profile))
     container.add_item(discord.ui.Separator())
     container.add_item(section_with_thumbnail(film, hit.poster_url))
-    container.add_item(discord.ui.TextDisplay(f"-# {fiche_meta_line(hit)}" + (f"  ·  [{_link_label(hit)}]({hit.url})" if hit.url else "")))
+    container.add_item(discord.ui.TextDisplay(f"-# {announce_footer_line(hit, via)}"))
     view.add_item(container)
     return view
+
+
+def announce_footer_line(hit: MediaHit, via: str = "") -> str:
+    """Auteur et genres, lien vers la source, et l'application si la note vient d'ailleurs que Discord."""
+    parts = [fiche_meta_line(hit)]
+    if hit.url:
+        parts.append(f"[{_link_label(hit)}]({hit.url})")
+    if via:
+        parts.append(f"**depuis {via}**")
+    return "  ·  ".join(part for part in parts if part)
 
 
 def render_announce_record(rec: FicheRecord, *, live: bool) -> discord.ui.LayoutView | None:
@@ -805,6 +817,7 @@ def render_announce_record(rec: FicheRecord, *, live: bool) -> discord.ui.Layout
         wid=rec.id,
         live=live,
         skin=rec.payload.get("star_skin"),
+        via=str(rec.payload.get("via") or ""),
     )
 
 

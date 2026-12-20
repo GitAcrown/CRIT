@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 import api.app
-from core import Database
+from core import Carnet, Database
 from core import acces as acces_
 
 from .test_api import ALICE, BOB, client  # noqa: F401  (fixture)
@@ -170,6 +170,33 @@ def test_permissions_et_notation_personnelle(client):
     nouvelle = f"{api}/moi/notes/3"
     assert client.put(nouvelle, headers=entete, json={"note": 0}).status_code == 204
     assert lire_note(ALICE, 3)["note"] == 0
+
+    # Annonces : seulement sur demande, et seulement si la note change.
+    assert client.put(note, headers=entete, json={"note": 7, "annoncer": "oui"}).status_code == 422
+    assert client.put(note, headers=entete, json={"note": 7, "annoncer": True}).status_code == 204
+    assert client.put(note, headers=entete, json={"note": 5, "annoncer": True}).status_code == 204
+    assert client.put(f"{api}/moi/notes/2", headers=entete, json={"note": 4, "annoncer": True}).status_code == 204
+
+    def annonces():
+        conn = sqlite3.connect(client.app.state.db.chemin)
+        try:
+            return conn.execute(
+                "SELECT user_id, media_id, client, updated FROM review_announces ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    assert annonces() == [(ALICE, 1, "IOCAST", 1), (ALICE, 2, "IOCAST", 1)]
+
+    async def prendre():
+        db = await Database.ouvrir(client.app.state.db.chemin)
+        try:
+            return [(int(r["media_id"]), r["client"]) for r in await Carnet(db).take_review_announces()]
+        finally:
+            await db.close()
+
+    assert asyncio.run(prendre()) == [(1, "IOCAST"), (2, "IOCAST")]
+    assert asyncio.run(prendre()) == []
 
     autres_jetons = client.get(f"{api}/moi/jetons", headers=alice).json()
     ancien = next(j["id"] for j in autres_jetons if j["actuel"])

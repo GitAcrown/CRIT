@@ -402,11 +402,28 @@ def _v4(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE guilds ADD COLUMN name TEXT")
 
 
+def _v5(conn: sqlite3.Connection) -> None:
+    # Notes écrites par une application (Iocast…) que le bot doit annoncer sur Discord.
+    conn.execute(
+        """CREATE TABLE review_announces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            client TEXT NOT NULL,
+            updated INTEGER NOT NULL CHECK (updated IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            handled_at INTEGER
+        ) STRICT"""
+    )
+    conn.execute("CREATE INDEX review_announces_pending ON review_announces (handled_at)")
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _v1,
     2: _v2,
     3: _v3,
     4: _v4,
+    5: _v5,
 }
 VERSION = max(MIGRATIONS)
 

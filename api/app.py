@@ -207,6 +207,7 @@ async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.S
     porteur.exiger("reviews:write")
     if await c.media_row(media_id) is None:
         raise HTTPException(404, "Œuvre inconnue.")
+    avant = await c.review_row(porteur.user_id, media_id) if porteur.user_id is not None else None
     maintenant = int(time.time())
     # Dérive l'auteur du jeton et vérifie encore sa validité dans l'écriture elle-même.
     nombre = await c.db.modifier(
@@ -225,6 +226,13 @@ async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.S
         if await c.media_row(media_id) is None:
             raise HTTPException(404, "Œuvre inconnue.")
         raise HTTPException(401, "Jeton révoqué.", headers={"WWW-Authenticate": "Bearer"})
+    if saisie.annoncer and (avant is None or int(avant["rating"]) != saisie.note):
+        jeton = await c.db.fetchone("SELECT label FROM api_tokens WHERE id=?", porteur.jeton_id)
+        # « Iocast · PC salon » → « Iocast » : l'annonce nomme l'application, pas l'appareil.
+        client = str(jeton["label"] if jeton else "").split(" · ")[0].strip() or "une application"
+        await c.queue_review_announce(
+            porteur.user_id, media_id, client=client, updated=avant is not None  # type: ignore[arg-type]
+        )
 
 
 # ---------------------------------------------------------------------------------------

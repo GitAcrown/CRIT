@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import time
+from typing import Any
 
 import aiohttp
 import discord
@@ -34,6 +35,7 @@ from .formatting import (
     autocomplete_query_value,
     prefix_autocomplete_hint,
     format_score,
+    hit_from_row,
     hit_identity,
     mention_of,
     season_media,
@@ -128,11 +130,13 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         self.bot.tree.remove_command("Ouvrir la fiche", type=discord.AppCommandType.message)
         self.bot.tree.add_command(self._fiche_menu)
         self._sweep_fiches.start()
+        self._announce_from_apps.start()
         if self.bot.is_ready():  # rechargement du cog à chaud
             asyncio.create_task(self._sync_all_members(), name="crit-sync-members")
 
     async def cog_unload(self) -> None:
         self._sweep_fiches.cancel()
+        self._announce_from_apps.cancel()
         for task in list(self._stream_end_tasks.values()):
             task.cancel()
         self._stream_end_tasks.clear()
@@ -163,6 +167,45 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
     @_sweep_fiches.before_loop
     async def _before_sweep_fiches(self) -> None:
         await self.bot.wait_until_ready()
+
+    @tasks.loop(seconds=5)
+    async def _announce_from_apps(self) -> None:
+        """Notes écrites par une application (Iocast…) : annoncées sur chaque serveur du membre,
+        selon ses réglages d'annonce, comme une note donnée sur Discord."""
+        try:
+            pending = await self.carnet.take_review_announces()
+        except Exception:
+            logger.exception("Lecture des annonces des applications impossible")
+            return
+        for event in pending:
+            try:
+                await self._announce_app_review(event)
+            except Exception:
+                logger.exception("Annonce de la note %s impossible", event["id"])
+
+    @_announce_from_apps.before_loop
+    async def _before_announce_from_apps(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def _announce_app_review(self, event: Any) -> None:
+        user_id, media_id = int(event["user_id"]), int(event["media_id"])
+        review = await self.carnet.review_row(user_id, media_id)
+        media = await self.carnet.media_row(media_id)
+        if review is None or media is None:
+            return
+        hit = hit_from_row(media)
+        for guild_id in await self.carnet.guild_ids_of(user_id):
+            guild = self.bot.get_guild(guild_id)
+            member = guild.get_member(user_id) if guild is not None else None
+            if member is None:
+                continue
+            await self.announce_review(
+                guild, member, hit, float(review["rating"]), str(review["comment"] or ""),
+                updated=bool(event["updated"]),
+                experienced_at=str(review["experienced_at"] or ""),
+                spoiler=bool(review["spoiler"]),
+                via=str(event["client"]),
+            )
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -319,7 +362,9 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         updated: bool,
         experienced_at: str = "",
         spoiler: bool = False,
+        via: str = "",
     ) -> None:
+        """`via` : application qui a écrit la note (« IOCAST »), vide pour une note donnée sur Discord."""
         prefs = await self.get_user_prefs(guild, user.id)
         if not prefs.announce_notes:
             return
@@ -340,6 +385,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
                 comment=comment,
                 experienced_at=experienced_at,
                 spoiler=spoiler,
+                via=via,
             ):
                 return
         skin = await self.star_skin_for(guild, user.id)
@@ -359,6 +405,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
                 "spoiler": spoiler,
                 "posted_at": posted_at,
                 "star_skin": skin.id,
+                "via": via,
             },
             ttl=ANNOUNCE_TTL,
         )
@@ -375,6 +422,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
             wid=wid,
             live=True,
             skin=skin,
+            via=via,
         )
         try:
             message = await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
@@ -395,6 +443,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         comment: str,
         experienced_at: str,
         spoiler: bool,
+        via: str = "",
     ) -> bool:
         if not rec.channel_id or not rec.message_id:
             return False
@@ -420,6 +469,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
                 "experienced_at": experienced_at,
                 "spoiler": spoiler,
                 "star_skin": skin.id,
+                "via": via,
             }
         )
         update_payload(rec.id, rec.payload)
@@ -437,6 +487,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
             wid=rec.id,
             live=True,
             skin=skin,
+            via=via,
         )
         try:
             channel = self.bot.get_channel(rec.channel_id) or await self.bot.fetch_channel(rec.channel_id)

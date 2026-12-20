@@ -100,6 +100,31 @@ class Carnet:
         )
         return {str(row["guild_id"]): row["name"] for row in rows}
 
+    # -- annonces des notes écrites hors de Discord ------------------------------------------
+
+    async def queue_review_announce(self, user_id: int, media_id: int, *, client: str, updated: bool) -> None:
+        """Demande au bot d'annoncer une note écrite par une application (Iocast…)."""
+        await self.db.execute(
+            """INSERT INTO review_announces (user_id, media_id, client, updated, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            user_id, media_id, client, int(updated), int(time.time()),
+        )
+
+    async def take_review_announces(self, *, max_age: int = 3600) -> list[Any]:
+        """Annonces en attente, marquées prises aussitôt (une seule tentative). Les trop
+        anciennes (bot arrêté longtemps) sont écartées sans être annoncées."""
+        now = int(time.time())
+        rows = await self.db.fetchall(
+            "SELECT * FROM review_announces WHERE handled_at IS NULL ORDER BY id"
+        )
+        if not rows:
+            return []
+        await self.db.execute(
+            f"UPDATE review_announces SET handled_at=? WHERE id IN ({','.join('?' * len(rows))})",
+            now, *(int(r["id"]) for r in rows),
+        )
+        return [r for r in rows if now - int(r["created_at"]) <= max_age]
+
     async def share_a_guild(self, left_id: int, right_id: int) -> bool:
         row = await self.db.fetchone(
             """SELECT 1 FROM members a JOIN members b ON a.guild_id = b.guild_id
