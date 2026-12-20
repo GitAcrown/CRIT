@@ -7,12 +7,15 @@ interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator, Literal
 
+import aiohttp
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 
+from cogs.reviews.providers import TMDBClient
 from core import Carnet, Database
 from core import acces as acces_
 from utils import fuzzy
@@ -28,9 +31,13 @@ async def _vie(app: FastAPI) -> AsyncIterator[None]:
     db = await Database.ouvrir()
     app.state.db = db
     app.state.carnet = Carnet(db)
+    # TMDB : pour ajouter au carnet une œuvre que personne n'a encore notée (Iocast).
+    http = aiohttp.ClientSession(headers={"User-Agent": "CRIT-API/1.0"})
+    app.state.tmdb = TMDBClient(http, os.environ.get("TMDB_API_KEY", "").strip())
     try:
         yield
     finally:
+        await http.close()
         await db.close()
 
 
@@ -251,6 +258,29 @@ async def chercher_oeuvre(
     porteur.exiger("catalogue:read")
     rows = await c.find_media_rows(source=source, source_id=source_id, media_type=type and _type(type))
     return [m.oeuvre(row) for row in rows]
+
+
+@v1.post("/oeuvres/tmdb", tags=["œuvres"])
+async def oeuvre_tmdb(request: Request, porteur: Porteur, c: LeCarnet, demande: m.DemandeOeuvreTmdb) -> m.Oeuvre:
+    """L'œuvre TMDB dans le carnet, ajoutée depuis TMDB si personne ne l'a encore notée : de quoi la noter
+    tout de suite. Réservé aux jetons qui peuvent noter."""
+    porteur.exiger("reviews:write")
+    rows = await c.find_media_rows(source="tmdb", source_id=demande.id, media_type=demande.type)
+    if rows:
+        return m.oeuvre(rows[0])
+    tmdb: TMDBClient = request.app.state.tmdb
+    if not tmdb.available:
+        raise HTTPException(503, "Catalogue TMDB indisponible.")
+    hits = await tmdb.lookup(demande.id, demande.type)
+    if not hits:
+        raise HTTPException(404, "Œuvre introuvable sur TMDB.")
+    hit = await tmdb.enrich(hits[0])
+    media_id = await c.upsert_media(
+        source=hit.source, source_id=hit.source_id, media_type=hit.media_type, title=hit.title,
+        subtitle=hit.subtitle, year=hit.year, poster_url=hit.poster_url, url=hit.url,
+        overview=hit.overview, genres=hit.genres, extra=hit.extra,
+    )
+    return m.oeuvre(await c.media_row(media_id))
 
 
 @v1.get("/oeuvres/{media_id}", tags=["œuvres"])

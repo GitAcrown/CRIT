@@ -148,6 +148,13 @@ class SaisieNote(BaseModel):
     )
 
 
+class DemandeOeuvreTmdb(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["movie", "tv"]
+    id: str = Field(pattern=r"^[0-9]{1,10}$", description="Identifiant TMDB, ex. 603")
+
+
 class DemandeAppairage(BaseModel):
     permissions: tuple[Permission, ...] = Field(default=LECTURE, max_length=len(LECTURE) + 1)
     client: str = Field(min_length=1, max_length=60, description="Nom de l'application, ex. « Iocast · PC salon »")

@@ -41,7 +41,7 @@ LIBELLES_PERMISSIONS = {
     "signets:read": "Lire tes signets et ceux des membres de tes serveurs",
     "servers:read": "Lire les catalogues, moyennes et critiques de tes serveurs",
     "lists:read": "Lire les listes de tes serveurs",
-    "reviews:write": "Créer et modifier tes propres notes sur 10",
+    "reviews:write": "Créer et modifier tes propres notes sur 10, et les annoncer comme sur Discord",
 }
 LECTURE = tuple(p for p in get_args(Permission) if p != "reviews:write")
 

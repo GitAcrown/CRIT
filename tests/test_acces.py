@@ -204,3 +204,47 @@ def test_permissions_et_notation_personnelle(client):
     jeton = client.get(f"{api}/moi/jetons", headers=entete).json()[0]["id"]
     assert client.delete(f"{api}/moi/jetons/{jeton}", headers=entete).status_code == 204
     assert client.put(note, headers=entete, json={"note": 1}).status_code == 401
+
+
+def test_ajouter_une_oeuvre_tmdb_pour_la_noter(client):
+    from cogs.reviews.providers import MediaHit
+
+    class FauxTmdb:
+        available = True
+        appels = 0
+
+        async def lookup(self, ident, kind):
+            FauxTmdb.appels += 1
+            if ident != "550":
+                return []
+            return [MediaHit("tmdb", "550", kind, "Fight Club", "David Fincher", 1999, genres=["Drame"])]
+
+        async def enrich(self, hit):
+            hit.extra = {"runtime": 139}
+            return hit
+
+    client.app.state.tmdb = FauxTmdb()
+    api = "/api/v1"
+    route = f"{api}/oeuvres/tmdb"
+    lecture = {"Authorization": f"Bearer {client.jetons['alice']}"}  # jeton sans reviews:write
+    assert client.post(route, headers=lecture, json={"type": "movie", "id": "550"}).status_code == 403
+
+    demande = client.post(f"{api}/appairage", json={
+        "client": "IOCAST", "permissions": ["profile:read", "catalogue:read", "reviews:write"]}).json()
+    assert _decider(client, demande["code"], ALICE, True) == "approved"
+    jeton = client.post(f"{api}/appairage/jeton", json={"code_appareil": demande["code_appareil"]}).json()["jeton"]
+    entete = {"Authorization": f"Bearer {jeton}"}
+
+    for charge in ({"type": "game", "id": "550"}, {"type": "movie", "id": "abc"}, {"type": "movie", "id": "1", "x": 1}):
+        assert client.post(route, headers=entete, json=charge).status_code == 422
+    # Déjà au carnet : rendue telle quelle, sans appel à TMDB.
+    assert client.post(route, headers=entete, json={"type": "movie", "id": "603"}).json()["id"] == 1
+    assert FauxTmdb.appels == 0
+    assert client.post(route, headers=entete, json={"type": "movie", "id": "999"}).status_code == 404
+    cree = client.post(route, headers=entete, json={"type": "movie", "id": "550"}).json()
+    assert (cree["titre"], cree["sous_titre"], cree["details"]) == ("Fight Club", "David Fincher", {"runtime": 139})
+    assert client.post(route, headers=entete, json={"type": "movie", "id": "550"}).json()["id"] == cree["id"]
+    assert client.put(f"{api}/moi/notes/{cree['id']}", headers=entete, json={"note": 9}).status_code == 204
+
+    client.app.state.tmdb = type("Absent", (), {"available": False})()
+    assert client.post(route, headers=entete, json={"type": "tv", "id": "1"}).status_code == 503
