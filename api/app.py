@@ -1,7 +1,8 @@
 """API web de CRIT (FastAPI), en lecture seule pour l'instant.
 
-Documentation interactive : /docs. Toutes les routes /v1 demandent un jeton
-(`Authorization: Bearer crit_…`), sauf /v1/sante.
+Tout vit sous /api (le reste de crit.eigenwe.lt est gardé pour le site). Documentation
+interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
+(`Authorization: Bearer crit_…`), sauf /api/v1/sante.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 
 from core import Carnet, Database
 from utils import fuzzy
@@ -36,7 +37,11 @@ app = FastAPI(
     version="1",
     summary="Le carnet de critiques de CRIT : notes, signets, listes et catalogues des serveurs.",
     lifespan=_vie,
+    docs_url="/api/docs",
+    redoc_url=None,
+    openapi_url="/api/openapi.json",
 )
+v1 = APIRouter(prefix="/api/v1")
 
 
 def carnet(request: Request) -> Carnet:
@@ -71,13 +76,13 @@ def _type(valeur: str | None) -> str:
 # Général
 # ---------------------------------------------------------------------------------------
 
-@app.get("/v1/sante", tags=["général"])
+@v1.get("/sante", tags=["général"])
 async def sante(request: Request) -> m.Sante:
     """Le service répond et la base est lisible. Sans jeton."""
     return m.Sante(ok=True, schema_base=await request.app.state.db.version())
 
 
-@app.get("/v1/moi", tags=["général"])
+@v1.get("/moi", tags=["général"])
 async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
     """Qui porte ce jeton, et les serveurs qu'il peut voir."""
     if porteur.service:
@@ -96,7 +101,7 @@ async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
 # Œuvres
 # ---------------------------------------------------------------------------------------
 
-@app.get("/v1/oeuvres", tags=["œuvres"])
+@v1.get("/oeuvres", tags=["œuvres"])
 async def chercher_oeuvre(
     porteur: Porteur,
     c: LeCarnet,
@@ -109,7 +114,7 @@ async def chercher_oeuvre(
     return [m.oeuvre(row) for row in rows]
 
 
-@app.get("/v1/oeuvres/{media_id}", tags=["œuvres"])
+@v1.get("/oeuvres/{media_id}", tags=["œuvres"])
 async def oeuvre(porteur: Porteur, c: LeCarnet, media_id: int) -> m.Oeuvre:
     row = await c.media_row(media_id)
     if row is None:
@@ -121,7 +126,7 @@ async def oeuvre(porteur: Porteur, c: LeCarnet, media_id: int) -> m.Oeuvre:
 # Membres
 # ---------------------------------------------------------------------------------------
 
-@app.get("/v1/membres/{user_id}", tags=["membres"])
+@v1.get("/membres/{user_id}", tags=["membres"])
 async def profil(porteur: Porteur, c: LeCarnet, user_id: int) -> m.Profil:
     await _membre_visible(porteur, c, user_id)
     favoris = []
@@ -132,7 +137,7 @@ async def profil(porteur: Porteur, c: LeCarnet, user_id: int) -> m.Profil:
     return m.profil(user_id, await c.users([user_id]), await c.xp(user_id), await c.review_counts(user_id), favoris)
 
 
-@app.get("/v1/membres/{user_id}/notes", tags=["membres"])
+@v1.get("/membres/{user_id}/notes", tags=["membres"])
 async def journal(
     porteur: Porteur,
     c: LeCarnet,
@@ -149,7 +154,7 @@ async def journal(
     return m.Page[m.Note](total=total, elements=[m.note(row) for row in rows])
 
 
-@app.get("/v1/membres/{user_id}/notes/{media_id}", tags=["membres"])
+@v1.get("/membres/{user_id}/notes/{media_id}", tags=["membres"])
 async def note_du_membre(porteur: Porteur, c: LeCarnet, user_id: int, media_id: int) -> m.Note:
     await _membre_visible(porteur, c, user_id)
     review = await c.review_row(user_id, media_id)
@@ -160,7 +165,7 @@ async def note_du_membre(porteur: Porteur, c: LeCarnet, user_id: int, media_id: 
     return m.note(row)
 
 
-@app.get("/v1/membres/{user_id}/signets", tags=["membres"])
+@v1.get("/membres/{user_id}/signets", tags=["membres"])
 async def signets(porteur: Porteur, c: LeCarnet, user_id: int) -> list[m.Signet]:
     await _membre_visible(porteur, c, user_id)
     return [m.Signet(oeuvre=m.oeuvre(row), ajoute_le=int(row["added_at"])) for row in await c.watchlist_rows(user_id)]
@@ -170,7 +175,7 @@ async def signets(porteur: Porteur, c: LeCarnet, user_id: int) -> list[m.Signet]
 # Serveurs
 # ---------------------------------------------------------------------------------------
 
-@app.get("/v1/serveurs/{guild_id}/membres", tags=["serveurs"])
+@v1.get("/serveurs/{guild_id}/membres", tags=["serveurs"])
 async def membres_du_serveur(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.Membre]:
     """Les membres du serveur qui ont un carnet."""
     await _serveur_visible(porteur, c, guild_id)
@@ -179,7 +184,7 @@ async def membres_du_serveur(porteur: Porteur, c: LeCarnet, guild_id: int) -> li
     return [m.membre(user_id, users) for user_id in ids]
 
 
-@app.get("/v1/serveurs/{guild_id}/catalogue", tags=["serveurs"])
+@v1.get("/serveurs/{guild_id}/catalogue", tags=["serveurs"])
 async def catalogue(
     porteur: Porteur,
     c: LeCarnet,
@@ -217,7 +222,7 @@ async def catalogue(
     )
 
 
-@app.get("/v1/serveurs/{guild_id}/oeuvres/{media_id}", tags=["serveurs"])
+@v1.get("/serveurs/{guild_id}/oeuvres/{media_id}", tags=["serveurs"])
 async def fiche(porteur: Porteur, c: LeCarnet, guild_id: int, media_id: int) -> m.FicheServeur:
     """Une œuvre vue depuis le serveur : moyenne et critiques de ses membres."""
     await _serveur_visible(porteur, c, guild_id)
@@ -235,7 +240,7 @@ async def fiche(porteur: Porteur, c: LeCarnet, guild_id: int, media_id: int) -> 
     )
 
 
-@app.get("/v1/serveurs/{guild_id}/listes", tags=["serveurs"])
+@v1.get("/serveurs/{guild_id}/listes", tags=["serveurs"])
 async def listes(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.ListeResume]:
     await _serveur_visible(porteur, c, guild_id)
     rows = await c.list_rows(guild_id)
@@ -243,7 +248,7 @@ async def listes(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.ListeRe
     return [m.liste_resume(r, users) for r in rows]
 
 
-@app.get("/v1/serveurs/{guild_id}/listes/{list_id}", tags=["serveurs"])
+@v1.get("/serveurs/{guild_id}/listes/{list_id}", tags=["serveurs"])
 async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m.Liste:
     await _serveur_visible(porteur, c, guild_id)
     row = await c.list_row(guild_id, list_id)
@@ -263,3 +268,6 @@ async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m
             for i in items
         ],
     )
+
+
+app.include_router(v1)

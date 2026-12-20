@@ -60,4 +60,4 @@ systemctl --user daemon-reload
 systemctl --user enable --now crit-api.service crit-bot.service
 sleep 5
 systemctl --user --no-pager --lines=0 status crit-api.service crit-bot.service || true
-curl -fsS http://127.0.0.1:8810/v1/sante && echo
+curl -fsS http://127.0.0.1:8810/api/v1/sante && echo

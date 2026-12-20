@@ -1,5 +1,5 @@
 [Unit]
-Description=CRIT (API web, api.eigenwe.lt via Cloudflare Tunnel)
+Description=CRIT (API web, crit.eigenwe.lt/api via Cloudflare Tunnel)
 After=network-online.target
 Wants=network-online.target
 

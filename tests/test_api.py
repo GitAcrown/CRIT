@@ -84,49 +84,49 @@ def _h(client, qui: str) -> dict[str, str]:
 
 
 def test_sante_sans_jeton(client):
-    r = client.get("/v1/sante")
+    r = client.get("/api/v1/sante")
     assert r.status_code == 200 and r.json() == {"ok": True, "schema_base": 1}
 
 
 def test_jeton_obligatoire(client):
-    assert client.get("/v1/moi").status_code == 401
-    assert client.get("/v1/moi", headers={"Authorization": "Bearer crit_faux"}).status_code == 401
-    assert client.get("/v1/moi", headers={"Authorization": "Bearer autre"}).status_code == 401
+    assert client.get("/api/v1/moi").status_code == 401
+    assert client.get("/api/v1/moi", headers={"Authorization": "Bearer crit_faux"}).status_code == 401
+    assert client.get("/api/v1/moi", headers={"Authorization": "Bearer autre"}).status_code == 401
 
 
 def test_moi(client):
-    assert client.get("/v1/moi", headers=_h(client, "service")).json() == {
+    assert client.get("/api/v1/moi", headers=_h(client, "service")).json() == {
         "type": "service", "membre": None, "serveurs": [],
     }
-    moi = client.get("/v1/moi", headers=_h(client, "alice")).json()
+    moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
     assert moi["membre"] == {"id": str(ALICE), "nom": "Alice", "avatar": "https://cdn/a.png"}
     assert moi["serveurs"] == [str(G1)]
 
 
 def test_droits_des_membres(client):
     alice = _h(client, "alice")
-    assert client.get(f"/v1/membres/{BOB}/notes", headers=alice).status_code == 200  # même serveur
-    assert client.get(f"/v1/membres/{CAROL}/notes", headers=alice).status_code == 403
-    assert client.get(f"/v1/serveurs/{G2}/catalogue", headers=alice).status_code == 403
-    assert client.get(f"/v1/serveurs/{G1}/catalogue", headers=alice).status_code == 200
+    assert client.get(f"/api/v1/membres/{BOB}/notes", headers=alice).status_code == 200  # même serveur
+    assert client.get(f"/api/v1/membres/{CAROL}/notes", headers=alice).status_code == 403
+    assert client.get(f"/api/v1/serveurs/{G2}/catalogue", headers=alice).status_code == 403
+    assert client.get(f"/api/v1/serveurs/{G1}/catalogue", headers=alice).status_code == 200
     service = _h(client, "service")
-    assert client.get(f"/v1/membres/{CAROL}/notes", headers=service).status_code == 200
-    assert client.get(f"/v1/serveurs/{G2}/catalogue", headers=service).status_code == 200
+    assert client.get(f"/api/v1/membres/{CAROL}/notes", headers=service).status_code == 200
+    assert client.get(f"/api/v1/serveurs/{G2}/catalogue", headers=service).status_code == 200
 
 
 def test_revocation(client):
     alice = _h(client, "alice")
-    assert client.get("/v1/moi", headers=alice).status_code == 200
+    assert client.get("/api/v1/moi", headers=alice).status_code == 200
     conn = sqlite3.connect(client.app.state.db.chemin)
     conn.execute("UPDATE api_tokens SET revoked_at=1 WHERE user_id=?", (ALICE,))
     conn.commit()
     conn.close()
-    assert client.get("/v1/moi", headers=alice).status_code == 401
+    assert client.get("/api/v1/moi", headers=alice).status_code == 401
 
 
 def test_journal_et_note(client):
     alice = _h(client, "alice")
-    page = client.get(f"/v1/membres/{ALICE}/notes", headers=alice).json()
+    page = client.get(f"/api/v1/membres/{ALICE}/notes", headers=alice).json()
     assert page["total"] == 2
     assert [e["oeuvre"]["titre"] for e in page["elements"]] == ["Game of Thrones", "Matrix"]
     serie, film = page["elements"]
@@ -135,52 +135,59 @@ def test_journal_et_note(client):
     assert film["oeuvre"]["genres"] == ["Action", "Science-Fiction"]
     assert film["oeuvre"]["details"] == {"runtime": 136}
 
-    films = client.get(f"/v1/membres/{ALICE}/notes?type=movie&limite=1", headers=alice).json()
+    films = client.get(f"/api/v1/membres/{ALICE}/notes?type=movie&limite=1", headers=alice).json()
     assert films["total"] == 1 and len(films["elements"]) == 1
-    assert client.get(f"/v1/membres/{ALICE}/notes?type=podcast", headers=alice).status_code == 422
+    assert client.get(f"/api/v1/membres/{ALICE}/notes?type=podcast", headers=alice).status_code == 422
 
-    note = client.get(f"/v1/membres/{BOB}/notes/1", headers=alice).json()
+    note = client.get(f"/api/v1/membres/{BOB}/notes/1", headers=alice).json()
     assert note["note"] == 6 and note["spoiler"] is True and note["oeuvre"]["id"] == 1
-    assert client.get(f"/v1/membres/{BOB}/notes/2", headers=alice).status_code == 404
+    assert client.get(f"/api/v1/membres/{BOB}/notes/2", headers=alice).status_code == 404
 
 
 def test_profil_et_signets(client):
     alice = _h(client, "alice")
-    profil = client.get(f"/v1/membres/{ALICE}", headers=alice).json()
+    profil = client.get(f"/api/v1/membres/{ALICE}", headers=alice).json()
     assert profil["xp"] == 1402 and profil["niveau"] == 5 and profil["titre"] == "Critique"
     assert profil["notes"] == 2 and profil["commentaires"] == 1
     assert [o["titre"] for o in profil["favoris"]] == ["Matrix"]
-    signets = client.get(f"/v1/membres/{BOB}/signets", headers=alice).json()
+    signets = client.get(f"/api/v1/membres/{BOB}/signets", headers=alice).json()
     assert signets == [{"oeuvre": signets[0]["oeuvre"], "ajoute_le": 50}]
     assert signets[0]["oeuvre"]["titre"] == "Portal 2"
 
 
 def test_catalogue_et_fiche(client):
     alice = _h(client, "alice")
-    cat = client.get(f"/v1/serveurs/{G1}/catalogue?tri=moyenne", headers=alice).json()
+    cat = client.get(f"/api/v1/serveurs/{G1}/catalogue?tri=moyenne", headers=alice).json()
     assert cat["total"] == 2  # Portal 2 n'est noté que par Carol, absente de G1
     assert [(e["oeuvre"]["titre"], e["moyenne"], e["nombre"]) for e in cat["elements"]] == [
         ("Matrix", 7.5, 2), ("Game of Thrones", 7.0, 1),
     ]
-    trouve = client.get(f"/v1/serveurs/{G1}/catalogue?q=matr", headers=alice).json()
+    trouve = client.get(f"/api/v1/serveurs/{G1}/catalogue?q=matr", headers=alice).json()
     assert [e["oeuvre"]["titre"] for e in trouve["elements"]] == ["Matrix"]
 
-    fiche = client.get(f"/v1/serveurs/{G1}/oeuvres/1", headers=alice).json()
+    fiche = client.get(f"/api/v1/serveurs/{G1}/oeuvres/1", headers=alice).json()
     assert fiche["moyenne"] == 7.5 and fiche["nombre"] == 2
     assert [(c["membre"]["nom"], c["note"]) for c in fiche["critiques"]] == [("Bob", 6), ("Alice", 9)]
-    assert client.get(f"/v1/serveurs/{G1}/oeuvres/99", headers=alice).status_code == 404
+    assert client.get(f"/api/v1/serveurs/{G1}/oeuvres/99", headers=alice).status_code == 404
 
-    trouve = client.get("/v1/oeuvres?source=tmdb&source_id=603&type=movie", headers=alice).json()
+    trouve = client.get("/api/v1/oeuvres?source=tmdb&source_id=603&type=movie", headers=alice).json()
     assert [o["id"] for o in trouve] == [1]
-    membres = client.get(f"/v1/serveurs/{G1}/membres", headers=alice).json()
+    membres = client.get(f"/api/v1/serveurs/{G1}/membres", headers=alice).json()
     assert [(mb["id"], mb["nom"]) for mb in membres] == [(str(ALICE), "Alice"), (str(BOB), "Bob")]
 
 
 def test_listes(client):
     alice = _h(client, "alice")
-    listes = client.get(f"/v1/serveurs/{G1}/listes", headers=alice).json()
+    listes = client.get(f"/api/v1/serveurs/{G1}/listes", headers=alice).json()
     assert [(li["titre"], li["nombre"], li["types"]) for li in listes] == [("À voir", 1, ["movie", "tv"])]
-    liste = client.get(f"/v1/serveurs/{G1}/listes/1", headers=alice).json()
+    liste = client.get(f"/api/v1/serveurs/{G1}/listes/1", headers=alice).json()
     assert liste["proprietaire"]["nom"] == "Alice"
     assert [(e["oeuvre"]["titre"], e["ajoute_par"]["nom"]) for e in liste["oeuvres"]] == [("Game of Thrones", "Bob")]
-    assert client.get(f"/v1/serveurs/{G2}/listes/1", headers=_h(client, "service")).status_code == 404
+    assert client.get(f"/api/v1/serveurs/{G2}/listes/1", headers=_h(client, "service")).status_code == 404
+
+
+def test_tout_sous_api(client):
+    assert client.get("/api/docs").status_code == 200
+    assert client.get("/api/openapi.json").json()["info"]["title"] == "CRIT"
+    for libre in ("/v1/sante", "/docs", "/openapi.json", "/"):  # gardés pour le site
+        assert client.get(libre).status_code == 404

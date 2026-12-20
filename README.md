@@ -33,7 +33,7 @@ Sur raspserver, deux services utilisateur (`deploy/`) : `crit-bot` et `crit-api`
 
 ## API
 
-`api.eigenwe.lt` (Cloudflare Tunnel → `127.0.0.1:8810`). Documentation interactive : `/docs`. En lecture seule pour l'instant : profil, notes, signets, catalogue et fiches d'un serveur, listes communes.
+`https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`) ; le reste de `crit.eigenwe.lt` est gardé pour un futur site, sur la même adresse que l'API. Documentation interactive : `/api/docs`. En lecture seule pour l'instant : profil, notes, signets, catalogue et fiches d'un serveur, listes communes.
 
 Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent. Les jetons se gèrent sur le serveur :
 
