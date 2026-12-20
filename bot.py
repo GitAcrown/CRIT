@@ -228,6 +228,15 @@ async def main() -> None:
                 if result.returncode == 0:
                     await ctx.send(f"**Mise à jour réussie.**\n```\n{output[:1800]}\n```")
                     logger.info(f"git pull réussi — redémarrage par {ctx.author}")
+                    # L'API partage le code du carnet : elle redémarre aussi (si elle tourne).
+                    try:
+                        subprocess.run(
+                            ["systemctl", "--user", "try-restart", "crit-api.service"],
+                            capture_output=True,
+                            timeout=30,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        logger.warning(f"Redémarrage de l'API impossible : {e}")
                     await bot.close()
                     os.execv(sys.executable, [sys.executable] + sys.argv)
                 else:

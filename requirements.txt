@@ -6,3 +6,5 @@ Pillow
 numpy
 opencv-python-headless
 colorgram.py
+fastapi
+uvicorn

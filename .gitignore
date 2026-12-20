@@ -9,3 +9,7 @@ venv/
 
 assets/emojis/.sync.json
 cogs/hertz/data/
+
+# Données : carnet, fiches publiées, sauvegardes (jamais dans git)
+data/
+cogs/reviews/data/

@@ -1,22 +1,22 @@
-"""Données du carnet (base commune à tous les serveurs) : réglages, notes, XP, listes.
+"""Données du carnet côté Discord : relie les vues du bot au cœur sans Discord (`core.Carnet`).
 
-Notes, XP, signets, favoris et préférences appartiennent au membre et le suivent partout.
-Les vues « serveur » (catalogue, moyennes, critiques d'une fiche, recommandations) ne
-comptent que les membres présents sur ce serveur, via la table `members`.
+Le SQL vit dans `core/carnet.py`, partagé avec l'API. Ici : caches, conversion des lignes en
+`MediaHit`, règles du bot (XP, quêtes, limites) et tout ce qui parle à Discord (salons,
+noms affichés, messages privés).
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-import json
 import random
 import time
 from typing import TYPE_CHECKING, Any
 
 import discord
 
-from utils import dataio, fuzzy
+from core import Carnet, Database
+from utils import fuzzy
 
 from .constants import (
     ALSO_LIKED_LIMIT,
@@ -39,7 +39,6 @@ from .constants import (
     NO_PINGS,
     TYPE_META,
 )
-from .database import DB_NAME
 from .quests import QuestEvent, QuestMixin
 from .formatting import (
     experienced_from_row,
@@ -69,7 +68,6 @@ from .progress import (
     apply_daily_limits,
     compute_review_xp,
     event_is_open,
-    format_unlocked_skins,
     level_for_xp,
     MIN_AFFINITY_OVERLAP,
     parse_unlocked_skins,
@@ -86,26 +84,38 @@ from .ui.fiche import also_liked_line
 if TYPE_CHECKING:
     from discord.ext import commands
 
-MEDIA_COLUMNS = (
-    "m.source, m.source_id, m.media_type, m.title, m.subtitle, m.year,"
-    " m.poster_url, m.url, m.overview, m.genres, m.extra_json"
-)
-# Restreint une requête aux membres présents sur le serveur (paramètre : guild_id).
-ON_SERVER = "JOIN members gm ON gm.user_id = {}.user_id AND gm.guild_id = ?"
+
+def media_fields(hit: MediaHit) -> dict[str, Any]:
+    """Champs de `Carnet.upsert_media` tirés d'une œuvre des catalogues."""
+    return {
+        "source": hit.source,
+        "source_id": hit.source_id,
+        "media_type": hit.media_type,
+        "title": hit.title,
+        "subtitle": hit.subtitle,
+        "year": hit.year,
+        "poster_url": hit.poster_url,
+        "url": hit.url,
+        "overview": hit.overview,
+        "genres": hit.genres,
+        "extra": hit.extra,
+    }
 
 
 class StorageMixin(QuestMixin):
-    """Accès à la base commune. Les vues passent la guilde pour les données propres au serveur."""
+    """Accès au carnet. Les vues passent la guilde pour les données propres au serveur."""
 
     bot: commands.Bot
-    data: dataio.CogData
+    base: Database
+    carnet: Carnet
     _comment_max: dict[int, int]
     _prefs: dict[int, UserPrefs]
     _known_members: set[tuple[int, int]]
 
     @property
-    def db(self) -> dataio.ModelDataManager:
-        return self.data.get(DB_NAME)
+    def db(self) -> Database:
+        """Connexion brute, pour les requêtes propres au bot (quêtes, streams, import)."""
+        return self.base
 
     # ------------------------------------------------------------------
     # Membres présents par serveur
@@ -115,81 +125,43 @@ class StorageMixin(QuestMixin):
         key = (guild_id, user_id)
         if key in self._known_members:
             return
-        await self.db.execute(
-            "INSERT OR IGNORE INTO members (guild_id, user_id) VALUES (?, ?)",
-            guild_id,
-            user_id,
-        )
+        await self.carnet.remember_member(guild_id, user_id)
         self._known_members.add(key)
 
     async def forget_member(self, guild_id: int, user_id: int) -> None:
         self._known_members.discard((guild_id, user_id))
-        await self.db.execute("DELETE FROM members WHERE guild_id=? AND user_id=?", guild_id, user_id)
+        await self.carnet.forget_member(guild_id, user_id)
 
     async def has_carnet(self, user_id: int) -> bool:
-        row = await self.db.fetchone(
-            """SELECT 1 AS n FROM reviews WHERE user_id=?
-               UNION ALL SELECT 1 FROM watchlist WHERE user_id=? LIMIT 1""",
-            user_id,
-            user_id,
-        )
-        return row is not None
+        return await self.carnet.has_carnet(user_id)
 
     async def sync_members(self, guild: discord.Guild) -> None:
-        """Aligne `members` sur la liste réelle du serveur pour tous les membres du carnet."""
+        """Aligne `members` sur la liste réelle du serveur pour tous les membres du carnet,
+        et tient à jour leurs noms et avatars (lus par l'API)."""
         if not guild.chunked:
             return
-        rows = await self.db.fetchall(
-            "SELECT user_id FROM reviews UNION SELECT user_id FROM watchlist UNION SELECT user_id FROM profiles"
-        )
-        present = [(guild.id, int(row["user_id"])) for row in rows if guild.get_member(int(row["user_id"]))]
-        await self.db.execute("DELETE FROM members WHERE guild_id=?", guild.id, commit=False)
-        await self.db.executemany("INSERT INTO members (guild_id, user_id) VALUES (?, ?)", present)
+        present: list[discord.Member] = []
+        for user_id in await self.carnet.carnet_user_ids():
+            member = guild.get_member(user_id)
+            if member is not None:
+                present.append(member)
+        await self.carnet.replace_guild_members(guild.id, [m.id for m in present])
+        await self.remember_users(present)
         self._known_members = {key for key in self._known_members if key[0] != guild.id}
-        self._known_members.update(present)
+        self._known_members.update((guild.id, m.id) for m in present)
+
+    async def remember_users(self, users: list[discord.abc.User]) -> None:
+        await self.carnet.save_users(
+            (u.id, u.global_name or u.name, u.display_avatar.url if u.display_avatar else None) for u in users
+        )
 
     # ------------------------------------------------------------------
     # Réglages du serveur
     # ------------------------------------------------------------------
 
-    async def _guild_setting(self, guild: discord.Guild, key: str) -> str | None:
-        row = await self.db.fetchone(
-            "SELECT value FROM guild_settings WHERE guild_id=? AND key=?",
-            guild.id,
-            key,
-        )
-        return str(row["value"]) if row else None
-
-    async def _set_guild_setting(self, guild: discord.Guild, key: str, value: Any) -> None:
-        await self.db.execute(
-            "INSERT OR REPLACE INTO guild_settings (guild_id, key, value) VALUES (?, ?, ?)",
-            guild.id,
-            key,
-            str(value),
-        )
-
     async def get_announce_route_ids(self, guild: discord.Guild) -> dict[str, int]:
-        routes: dict[str, int] = {}
-        default_id = await self._guild_setting(guild, "AnnounceChannelID")
-        if default_id and default_id.isdigit() and int(default_id):
-            routes[ANNOUNCE_ROUTE_ALL] = int(default_id)
-        raw = await self._guild_setting(guild, "AnnounceChannelsByType")
-        if raw:
-            try:
-                parsed = json.loads(raw)
-            except (TypeError, json.JSONDecodeError):
-                parsed = {}
-            if isinstance(parsed, dict):
-                for key, value in parsed.items():
-                    if key not in TYPE_META:
-                        continue
-                    try:
-                        channel_id = int(value)
-                    except (TypeError, ValueError):
-                        continue
-                    if channel_id:
-                        routes[key] = channel_id
-        return routes
+        routes = await self.carnet.announce_routes(guild.id)
+        return {route: channel for route, channel in routes.items() if route == ANNOUNCE_ROUTE_ALL or route in TYPE_META}
 
     async def get_announce_channels(self, guild: discord.Guild) -> dict[str, discord.TextChannel]:
         resolved: dict[str, discord.TextChannel] = {}
@@ -202,21 +174,9 @@ class StorageMixin(QuestMixin):
     async def set_announce_route(
         self, guild: discord.Guild, route: str, channel_id: int | None
     ) -> None:
-        if route == ANNOUNCE_ROUTE_ALL:
-            await self._set_guild_setting(guild, "AnnounceChannelID", channel_id or 0)
+        if route != ANNOUNCE_ROUTE_ALL and route not in TYPE_META:
             return
-        if route not in TYPE_META:
-            return
-        typed = {
-            key: value
-            for key, value in (await self.get_announce_route_ids(guild)).items()
-            if key in TYPE_META
-        }
-        if channel_id:
-            typed[route] = int(channel_id)
-        else:
-            typed.pop(route, None)
-        await self._set_guild_setting(guild, "AnnounceChannelsByType", json.dumps(typed))
+        await self.carnet.set_announce_route(guild.id, route, channel_id)
 
     async def get_announce_channel(
         self, guild: discord.Guild, media_type: str | None = None
@@ -236,15 +196,14 @@ class StorageMixin(QuestMixin):
         cached = self._comment_max.get(guild.id)
         if cached is not None:
             return cached
-        raw = await self._guild_setting(guild, "MaxCommentLength")
-        value = int(raw) if raw and raw.isdigit() and int(raw) else DEFAULT_COMMENT_MAX
+        value = await self.carnet.comment_max(guild.id) or DEFAULT_COMMENT_MAX
         value = max(MIN_COMMENT_MAX, min(MAX_COMMENT_MAX, value))
         self._comment_max[guild.id] = value
         return value
 
     async def set_comment_max(self, guild: discord.Guild, value: int) -> None:
         value = max(MIN_COMMENT_MAX, min(MAX_COMMENT_MAX, int(value)))
-        await self._set_guild_setting(guild, "MaxCommentLength", value)
+        await self.carnet.set_comment_max(guild.id, value)
         self._comment_max[guild.id] = value
 
     # ------------------------------------------------------------------
@@ -255,8 +214,12 @@ class StorageMixin(QuestMixin):
         cached = self._prefs.get(user_id)
         if cached is not None:
             return cached
-        row = await self.db.fetchone("SELECT * FROM preferences WHERE user_id=?", user_id)
-        prefs = prefs_from_row(row)
+        row = await self.carnet.prefs_row(user_id)
+        if row is None:
+            # Jamais réglées : des skins peuvent tout de même avoir été gagnés.
+            prefs = replace(UserPrefs(), unlocked_skins=parse_unlocked_skins(await self.carnet.unlocked_skins(user_id)))
+        else:
+            prefs = prefs_from_row(row)
         self._prefs[user_id] = prefs
         return prefs
 
@@ -284,21 +247,19 @@ class StorageMixin(QuestMixin):
         if "unlocked_skins" in updates:
             cleaned["unlocked_skins"] = parse_unlocked_skins(updates["unlocked_skins"])
         prefs = replace(current, **cleaned) if cleaned else current
-        await self.db.execute(
-            """INSERT OR REPLACE INTO preferences
-               (user_id, default_date, default_list_edit, default_search_type, announce_notes, stream_remind,
-                stream_voice_status, star_skin, unlocked_skins, bookmark_notify)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        await self.carnet.save_prefs(
             user_id,
-            prefs.default_date,
-            prefs.default_list_edit,
-            prefs.default_search_type,
-            int(prefs.announce_notes),
-            int(prefs.stream_remind),
-            int(prefs.stream_voice_status),
-            prefs.star_skin,
-            format_unlocked_skins(prefs.unlocked_skins),
-            int(prefs.bookmark_notify),
+            {
+                "default_date": prefs.default_date,
+                "default_list_edit": prefs.default_list_edit,
+                "default_search_type": prefs.default_search_type,
+                "announce_notes": int(prefs.announce_notes),
+                "stream_remind": int(prefs.stream_remind),
+                "stream_voice_status": int(prefs.stream_voice_status),
+                "star_skin": prefs.star_skin,
+                "bookmark_notify": int(prefs.bookmark_notify),
+            },
+            prefs.unlocked_skins,
         )
         self._prefs[user_id] = prefs
         return prefs
@@ -342,31 +303,20 @@ class StorageMixin(QuestMixin):
 
     async def counts(self, guild: discord.Guild) -> tuple[int, int]:
         """Notes et œuvres notées par les membres de ce serveur."""
-        row = await self.db.fetchone(
-            f"""SELECT COUNT(*) AS n, COUNT(DISTINCT r.media_id) AS media
-                FROM reviews r {ON_SERVER.format("r")}""",
-            guild.id,
-        )
-        return (int(row["n"]), int(row["media"])) if row else (0, 0)
+        return await self.carnet.counts(guild.id)
 
     # ------------------------------------------------------------------
     # XP / affinités
     # ------------------------------------------------------------------
 
     async def get_profile_xp(self, guild: discord.Guild | None, user_id: int) -> int:
-        row = await self.db.fetchone("SELECT xp FROM profiles WHERE user_id=?", user_id)
-        return int(row["xp"]) if row else 0
+        return await self.carnet.xp(user_id)
 
     async def get_titles(self, guild: discord.Guild | None, user_ids: list[int]) -> dict[int, str]:
         unique = list({int(user_id) for user_id in user_ids})
         if not unique:
             return {}
-        placeholders = ", ".join("?" for _ in unique)
-        rows = await self.db.fetchall(
-            f"SELECT user_id, xp FROM profiles WHERE user_id IN ({placeholders})",
-            *unique,
-        )
-        xp_by_user = {int(row["user_id"]): int(row["xp"]) for row in rows}
+        xp_by_user = await self.carnet.xp_many(unique)
         special = await self.special_titles_for(unique)
         return {
             user_id: special.get(user_id) or level_title_label(level_for_xp(xp_by_user.get(user_id, 0)))
@@ -383,7 +333,7 @@ class StorageMixin(QuestMixin):
         new_comment: bool,
     ) -> XpAward:
         today = time.strftime("%Y-%m-%d")
-        row = await self.db.fetchone("SELECT * FROM profiles WHERE user_id=?", user_id)
+        row = await self.carnet.profile_row(user_id)
         if row is None:
             xp = daily_xp = daily_awards = 0
             daily_date = ""
@@ -405,21 +355,13 @@ class StorageMixin(QuestMixin):
         if gained:
             daily_awards += 1
         new_level = level_for_xp(xp)
-        await self.db.execute(
-            """INSERT INTO profiles (user_id, xp, daily_xp, daily_date, daily_awards, last_level)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(user_id) DO UPDATE SET
-                 xp=excluded.xp,
-                 daily_xp=excluded.daily_xp,
-                 daily_date=excluded.daily_date,
-                 daily_awards=excluded.daily_awards,
-                 last_level=excluded.last_level""",
+        await self.carnet.save_profile(
             user_id,
-            xp,
-            daily_xp,
-            daily_date,
-            daily_awards,
-            new_level,
+            xp=xp,
+            daily_xp=daily_xp,
+            daily_date=daily_date,
+            daily_awards=daily_awards,
+            last_level=new_level,
         )
         return XpAward(
             gained=gained,
@@ -494,19 +436,8 @@ class StorageMixin(QuestMixin):
         )
 
     async def list_affinities(self, guild: discord.Guild, user_id: int) -> list[Affinity]:
-        rows = await self.db.fetchall(
-            f"""SELECT r2.user_id AS other_id, r1.rating AS left_rating, r2.rating AS right_rating,
-                       m.title, m.year
-                FROM reviews r1
-                JOIN reviews r2 ON r1.media_id = r2.media_id AND r2.user_id != r1.user_id
-                {ON_SERVER.format("r2")}
-                JOIN media m ON m.id = r1.media_id
-                WHERE r1.user_id=?""",
-            guild.id,
-            user_id,
-        )
         grouped: dict[int, list[tuple[str, float, float]]] = {}
-        for row in rows:
+        for row in await self.carnet.affinity_rows(guild.id, user_id):
             title = row["title"] + (f" ({row['year']})" if row["year"] else "")
             grouped.setdefault(int(row["other_id"]), []).append(
                 (title, float(row["left_rating"]), float(row["right_rating"]))
@@ -520,15 +451,7 @@ class StorageMixin(QuestMixin):
         return affinities
 
     async def get_affinity(self, guild: discord.Guild, left_id: int, right_id: int) -> Affinity | None:
-        rows = await self.db.fetchall(
-            """SELECT r1.rating AS left_rating, r2.rating AS right_rating, m.title, m.year
-               FROM reviews r1
-               JOIN reviews r2 ON r1.media_id = r2.media_id AND r2.user_id=?
-               JOIN media m ON m.id = r1.media_id
-               WHERE r1.user_id=?""",
-            right_id,
-            left_id,
-        )
+        rows = await self.carnet.pair_rows(left_id, right_id)
         if not rows:
             return None
         pairs = [
@@ -547,38 +470,20 @@ class StorageMixin(QuestMixin):
 
     async def add_watchlist(self, guild: discord.Guild | None, user_id: int, hit: MediaHit) -> None:
         media_id = await self.upsert_media(guild, hit)
-        if not await self.is_on_watchlist(guild, user_id, media_id):
+        if not await self.carnet.is_on_watchlist(user_id, media_id):
             await self.record_quest_event(user_id, QuestEvent("bookmark", hit))
-        await self.db.execute(
-            """INSERT INTO watchlist (user_id, media_id, added_at) VALUES (?, ?, ?)
-               ON CONFLICT(user_id, media_id) DO UPDATE SET added_at=excluded.added_at""",
-            user_id,
-            media_id,
-            int(time.time()),
-        )
+        await self.carnet.add_watchlist(user_id, media_id)
 
     async def remove_watchlist(self, guild: discord.Guild | None, user_id: int, media_id: int) -> None:
-        await self.db.execute("DELETE FROM watchlist WHERE user_id=? AND media_id=?", user_id, media_id)
+        await self.carnet.remove_watchlist(user_id, media_id)
 
     async def is_on_watchlist(self, guild: discord.Guild | None, user_id: int, media_id: int) -> bool:
-        row = await self.db.fetchone(
-            "SELECT 1 AS n FROM watchlist WHERE user_id=? AND media_id=?",
-            user_id,
-            media_id,
-        )
-        return row is not None
+        return await self.carnet.is_on_watchlist(user_id, media_id)
 
     async def load_watchlist(
         self, guild: discord.Guild | None, user_id: int
     ) -> list[tuple[MediaHit, Any]]:
-        rows = await self.db.fetchall(
-            f"""SELECT w.*, {MEDIA_COLUMNS}
-                FROM watchlist w JOIN media m ON m.id = w.media_id
-                WHERE w.user_id=?
-                ORDER BY w.added_at DESC""",
-            user_id,
-        )
-        return [(hit_from_row(row), row) for row in rows]
+        return [(hit_from_row(row), row) for row in await self.carnet.watchlist_rows(user_id)]
 
     # ------------------------------------------------------------------
     # Listes communes (propres au serveur)
@@ -622,36 +527,14 @@ class StorageMixin(QuestMixin):
         }
 
     async def load_shared_lists(self, guild: discord.Guild) -> list[dict[str, Any]]:
-        rows = await self.db.fetchall(
-            """SELECT l.*, COUNT(i.media_id) AS item_count
-               FROM shared_lists l
-               LEFT JOIN shared_list_items i ON i.list_id = l.id
-               WHERE l.guild_id=?
-               GROUP BY l.id
-               ORDER BY l.created_at DESC""",
-            guild.id,
-        )
-        return [self._shared_list_from_row(row) for row in rows]
+        return [self._shared_list_from_row(row) for row in await self.carnet.list_rows(guild.id)]
 
     async def get_shared_list(self, guild: discord.Guild, list_id: int) -> dict[str, Any] | None:
-        row = await self.db.fetchone(
-            """SELECT l.*, COUNT(i.media_id) AS item_count
-               FROM shared_lists l
-               LEFT JOIN shared_list_items i ON i.list_id = l.id
-               WHERE l.id=? AND l.guild_id=?
-               GROUP BY l.id""",
-            list_id,
-            guild.id,
-        )
+        row = await self.carnet.list_row(guild.id, list_id)
         return self._shared_list_from_row(row) if row else None
 
     async def count_owned_lists(self, guild: discord.Guild, user_id: int) -> int:
-        row = await self.db.fetchone(
-            "SELECT COUNT(*) AS n FROM shared_lists WHERE guild_id=? AND owner_id=?",
-            guild.id,
-            user_id,
-        )
-        return int(row["n"]) if row else 0
+        return await self.carnet.count_owned_lists(guild.id, user_id)
 
     async def create_shared_list(
         self,
@@ -663,19 +546,15 @@ class StorageMixin(QuestMixin):
     ) -> dict[str, Any]:
         prefs = await self.get_user_prefs(guild, user_id)
         edit_mode = prefs.default_list_edit if prefs.default_list_edit in LIST_EDIT_MODES else "owner"
-        await self.db.execute(
-            """INSERT INTO shared_lists (guild_id, owner_id, title, description, edit_mode, allowed_types, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        list_id = await self.carnet.create_list(
             guild.id,
             user_id,
             title.strip()[:LIST_TITLE_MAX],
             description.strip()[:LIST_DESC_MAX],
             edit_mode,
             format_list_types(parse_list_types(allowed_types)),
-            int(time.time()),
         )
-        row = await self.db.fetchone("SELECT last_insert_rowid() AS id")
-        created = await self.get_shared_list(guild, int(row["id"])) if row else None
+        created = await self.get_shared_list(guild, list_id)
         assert created is not None
         return created
 
@@ -692,55 +571,35 @@ class StorageMixin(QuestMixin):
         record = await self.get_shared_list(guild, list_id)
         if record is None:
             return
-        await self.db.execute(
-            "UPDATE shared_lists SET title=?, description=?, edit_mode=?, allowed_types=? WHERE id=?",
-            (title.strip()[:LIST_TITLE_MAX] if title is not None else record["title"]),
-            (description.strip()[:LIST_DESC_MAX] if description is not None else record["description"]),
-            (edit_mode if edit_mode in LIST_EDIT_MODES else record["edit_mode"]),
-            (
+        await self.carnet.update_list(
+            list_id,
+            title=(title.strip()[:LIST_TITLE_MAX] if title is not None else record["title"]),
+            description=(description.strip()[:LIST_DESC_MAX] if description is not None else record["description"]),
+            edit_mode=(edit_mode if edit_mode in LIST_EDIT_MODES else record["edit_mode"]),
+            allowed_types=(
                 format_list_types(parse_list_types(allowed_types))
                 if allowed_types is not None
                 else record.get("allowed_types") or ""
             ),
-            list_id,
         )
 
     async def delete_shared_list(self, guild: discord.Guild, list_id: int) -> None:
         if await self.get_shared_list(guild, list_id) is None:
             return
-        await self.db.execute("DELETE FROM shared_list_items WHERE list_id=?", list_id, commit=False)
-        await self.db.execute("DELETE FROM shared_list_editors WHERE list_id=?", list_id, commit=False)
-        await self.db.execute("DELETE FROM shared_lists WHERE id=?", list_id)
+        await self.carnet.delete_list(list_id)
 
     async def load_shared_list_editors(self, guild: discord.Guild, list_id: int) -> list[int]:
-        rows = await self.db.fetchall(
-            "SELECT user_id FROM shared_list_editors WHERE list_id=?",
-            list_id,
-        )
-        return [int(row["user_id"]) for row in rows]
+        return await self.carnet.list_editor_ids(list_id)
 
     async def set_shared_list_editors(
         self, guild: discord.Guild, list_id: int, user_ids: list[int]
     ) -> None:
-        unique = list(dict.fromkeys(user_ids))[:25]
-        await self.db.execute("DELETE FROM shared_list_editors WHERE list_id=?", list_id, commit=not unique)
-        if unique:
-            await self.db.executemany(
-                "INSERT INTO shared_list_editors (list_id, user_id) VALUES (?, ?)",
-                [(list_id, user_id) for user_id in unique],
-            )
+        await self.carnet.set_list_editors(list_id, list(dict.fromkeys(user_ids))[:25])
 
     async def load_shared_list_items(
         self, guild: discord.Guild, list_id: int
     ) -> list[tuple[MediaHit, Any]]:
-        rows = await self.db.fetchall(
-            f"""SELECT i.*, {MEDIA_COLUMNS}
-                FROM shared_list_items i JOIN media m ON m.id = i.media_id
-                WHERE i.list_id=?
-                ORDER BY i.added_at DESC""",
-            list_id,
-        )
-        return [(hit_from_row(row), row) for row in rows]
+        return [(hit_from_row(row), row) for row in await self.carnet.list_item_rows(list_id)]
 
     async def add_shared_list_item(
         self, guild: discord.Guild, list_id: int, user_id: int, hit: MediaHit
@@ -753,58 +612,27 @@ class StorageMixin(QuestMixin):
         if record["item_count"] >= MAX_LIST_ITEMS:
             return f"Cette liste est pleine ({MAX_LIST_ITEMS} œuvres)."
         media_id = await self.upsert_media(guild, hit)
-        existing = await self.db.fetchone(
-            "SELECT 1 AS n FROM shared_list_items WHERE list_id=? AND media_id=?",
-            list_id,
-            media_id,
-        )
-        if existing:
+        if await self.carnet.list_has_item(list_id, media_id):
             return "Cette œuvre est déjà dans la liste."
-        await self.db.execute(
-            "INSERT INTO shared_list_items (list_id, media_id, added_by, added_at) VALUES (?, ?, ?, ?)",
-            list_id,
-            media_id,
-            user_id,
-            int(time.time()),
-        )
+        await self.carnet.add_list_item(list_id, media_id, user_id)
         await self.record_quest_event(user_id, QuestEvent("list_add", hit))
         return None
 
     async def load_favorite_ids(self, user_id: int) -> list[int]:
         """Œuvres préférées du carnet, dans l'ordre choisi."""
-        rows = await self.db.fetchall(
-            "SELECT media_id FROM favorites WHERE user_id=? ORDER BY slot", user_id
-        )
-        return [int(row["media_id"]) for row in rows]
+        return await self.carnet.favorite_ids(user_id)
 
     async def set_favorites(self, user_id: int, media_ids: list[int]) -> None:
-        await self.db.execute("DELETE FROM favorites WHERE user_id=?", user_id, commit=not media_ids)
-        if media_ids:
-            await self.db.executemany(
-                "INSERT INTO favorites (user_id, slot, media_id) VALUES (?, ?, ?)",
-                [(user_id, slot, media_id) for slot, media_id in enumerate(media_ids, start=1)],
-            )
+        await self.carnet.set_favorites(user_id, media_ids)
 
     async def shared_lists_with_media(self, media_id: int, list_ids: list[int]) -> set[int]:
         """Parmi `list_ids`, celles qui contiennent déjà l'œuvre."""
-        if not media_id or not list_ids:
-            return set()
-        marks = ",".join("?" * len(list_ids))
-        rows = await self.db.fetchall(
-            f"SELECT list_id FROM shared_list_items WHERE media_id=? AND list_id IN ({marks})",
-            media_id,
-            *list_ids,
-        )
-        return {int(row["list_id"]) for row in rows}
+        return await self.carnet.lists_with_media(media_id, list_ids)
 
     async def remove_shared_list_item(
         self, guild: discord.Guild, list_id: int, media_id: int
     ) -> None:
-        await self.db.execute(
-            "DELETE FROM shared_list_items WHERE list_id=? AND media_id=?",
-            list_id,
-            media_id,
-        )
+        await self.carnet.remove_list_item(list_id, media_id)
 
     # ------------------------------------------------------------------
     # Journal, catalogue du serveur et recommandations
@@ -813,26 +641,11 @@ class StorageMixin(QuestMixin):
     async def load_journal(
         self, guild: discord.Guild | None, user_id: int, media_type: str = "all"
     ) -> list[tuple[MediaHit, Any]]:
-        sql = f"""SELECT r.*, {MEDIA_COLUMNS}
-                  FROM reviews r JOIN media m ON m.id = r.media_id
-                  WHERE r.user_id=?"""
-        args: list[Any] = [user_id]
-        if media_type != "all":
-            sql += " AND m.media_type=?"
-            args.append(media_type)
-        rows = await self.db.fetchall(sql + " ORDER BY r.updated_at DESC", *args)
-        return [(hit_from_row(row), row) for row in rows]
+        return [(hit_from_row(row), row) for row in await self.carnet.journal_rows(user_id, media_type)]
 
     async def load_wrapped_rows(self, guild: discord.Guild, user_id: int) -> list[Any]:
         """Critiques du membre et de tous les membres du serveur ; `on_server` distingue ces derniers."""
-        return await self.db.fetchall(
-            f"""SELECT r.*, {MEDIA_COLUMNS}, gm.user_id IS NOT NULL AS on_server
-                FROM reviews r JOIN media m ON m.id = r.media_id
-                LEFT JOIN members gm ON gm.user_id = r.user_id AND gm.guild_id = ?
-                WHERE gm.user_id IS NOT NULL OR r.user_id = ?""",
-            guild.id,
-            user_id,
-        )
+        return await self.carnet.wrapped_rows(guild.id, user_id)
 
     async def load_catalog(
         self,
@@ -843,25 +656,9 @@ class StorageMixin(QuestMixin):
         media_type: str = "all",
         min_rating: float | None = None,
     ) -> list[tuple[MediaHit, float, int, int]]:
-        sql = f"""SELECT m.*, AVG(r.rating) AS avg_rating, COUNT(r.id) AS n,
-                         MAX(r.updated_at) AS latest
-                  FROM media m JOIN reviews r ON r.media_id = m.id
-                  {ON_SERVER.format("r")}"""
-        clauses: list[str] = []
-        args: list[Any] = [guild.id]
-        if member_id:
-            clauses.append("r.user_id=?")
-            args.append(member_id)
-        if media_type != "all":
-            clauses.append("m.media_type=?")
-            args.append(media_type)
-        if min_rating is not None:
-            clauses.append("r.rating>=?")
-            args.append(min_rating)
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " GROUP BY m.id"
-        rows = await self.db.fetchall(sql, *args)
+        rows = await self.carnet.catalog_rows(
+            guild.id, member_id=member_id, media_type=media_type, min_rating=min_rating
+        )
         items = [
             (hit_from_row(row), float(row["avg_rating"]), int(row["n"]), int(row["latest"] or 0))
             for row in rows
@@ -884,30 +681,14 @@ class StorageMixin(QuestMixin):
         """Œuvres aussi notées haut par les membres du serveur qui ont aimé celle-ci."""
         if not media_id:
             return []
-        likers = await self.db.fetchall(
-            f"""SELECT r.user_id FROM reviews r {ON_SERVER.format("r")}
-                WHERE r.media_id=? AND r.rating>=? AND r.user_id!=?""",
+        rows = await self.carnet.also_liked_rows(
             guild.id,
             media_id,
-            LIKE_RATING,
-            viewer_id or 0,
+            like_rating=LIKE_RATING,
+            minimum=ALSO_LIKED_MIN,
+            limit=ALSO_LIKED_LIMIT,
+            viewer_id=viewer_id,
         )
-        ids = [int(row["user_id"]) for row in likers]
-        if len(ids) < ALSO_LIKED_MIN:
-            return []
-        marks = ",".join("?" * len(ids))
-        sql = f"""SELECT {MEDIA_COLUMNS},
-                         AVG(r.rating) AS avg_rating, COUNT(DISTINCT r.user_id) AS people
-                  FROM reviews r JOIN media m ON m.id = r.media_id
-                  WHERE r.rating>=? AND r.media_id!=? AND r.user_id IN ({marks})"""
-        args: list[Any] = [LIKE_RATING, media_id, *ids]
-        if viewer_id is not None:
-            sql += " AND r.media_id NOT IN (SELECT media_id FROM reviews WHERE user_id=?)"
-            args.append(viewer_id)
-        sql += """ GROUP BY m.id HAVING COUNT(DISTINCT r.user_id)>=?
-                   ORDER BY people DESC, avg_rating DESC LIMIT ?"""
-        args.extend([ALSO_LIKED_MIN, ALSO_LIKED_LIMIT])
-        rows = await self.db.fetchall(sql, *args)
         return [(hit_from_row(row), float(row["avg_rating"]), int(row["people"])) for row in rows]
 
     async def also_liked_similar(
@@ -918,20 +699,9 @@ class StorageMixin(QuestMixin):
         """Œuvres notées pareil, par une large part de ceux qui ont noté les deux."""
         if not media_id:
             return []
-        rows = await self.db.fetchall(
-            f"""SELECT r1.rating AS left_rating, r2.rating AS right_rating,
-                       m.id AS other_media, {MEDIA_COLUMNS}
-                FROM reviews r1
-                {ON_SERVER.format("r1")}
-                JOIN reviews r2 ON r2.user_id = r1.user_id AND r2.media_id != r1.media_id
-                JOIN media m ON m.id = r2.media_id
-                WHERE r1.media_id=?""",
-            guild.id,
-            media_id,
-        )
         grouped: dict[int, list[tuple[float, float]]] = {}
         sample: dict[int, Any] = {}
-        for row in rows:
+        for row in await self.carnet.similar_rows(guild.id, media_id):
             other_id = int(row["other_media"])
             grouped.setdefault(other_id, []).append((float(row["left_rating"]), float(row["right_rating"])))
             sample[other_id] = row
@@ -976,43 +746,21 @@ class StorageMixin(QuestMixin):
     ) -> tuple[list[tuple[MediaHit, float, int]], str]:
         """Œuvres non notées, aimées par des membres du serveur proches du goût de user_id."""
         empty = "*Pas encore assez de goûts en commun pour recommander quelque chose.*"
-        liked = await self.db.fetchone(
-            "SELECT 1 AS n FROM reviews WHERE user_id=? AND rating>=? LIMIT 1",
-            user_id,
-            LIKE_RATING,
-        )
-        if liked is None:
+        if not await self.carnet.likes_something(user_id, LIKE_RATING):
             return [], "*Note quelques œuvres à 7 ou plus pour avoir des recommandations.*"
-        peers = await self.db.fetchall(
-            f"""SELECT r2.user_id AS other_id
-                FROM reviews r1
-                JOIN reviews r2 ON r1.media_id = r2.media_id AND r2.user_id != r1.user_id
-                {ON_SERVER.format("r2")}
-                WHERE r1.user_id=?
-                GROUP BY r2.user_id
-                HAVING COUNT(*)>=? AND AVG(ABS(r1.rating - r2.rating))<=?""",
-            guild.id,
-            user_id,
-            MIN_AFFINITY_OVERLAP,
-            FOR_YOU_MAX_GAP,
+        peer_ids = await self.carnet.peer_ids(
+            guild.id, user_id, min_overlap=MIN_AFFINITY_OVERLAP, max_gap=FOR_YOU_MAX_GAP
         )
-        peer_ids = [int(row["other_id"]) for row in peers]
         if len(peer_ids) < ALSO_LIKED_MIN:
             return [], empty
-        marks = ",".join("?" * len(peer_ids))
-        sql = f"""SELECT {MEDIA_COLUMNS},
-                         AVG(r.rating) AS avg_rating, COUNT(DISTINCT r.user_id) AS people
-                  FROM reviews r JOIN media m ON m.id = r.media_id
-                  WHERE r.rating>=? AND r.user_id IN ({marks})
-                    AND r.media_id NOT IN (SELECT media_id FROM reviews WHERE user_id=?)"""
-        args: list[Any] = [LIKE_RATING, *peer_ids, user_id]
-        if media_type != "all":
-            sql += " AND m.media_type=?"
-            args.append(media_type)
-        sql += """ GROUP BY m.id HAVING COUNT(DISTINCT r.user_id)>=?
-                   ORDER BY people DESC, avg_rating DESC LIMIT ?"""
-        args.extend([ALSO_LIKED_MIN, FOR_YOU_LIMIT])
-        rows = await self.db.fetchall(sql, *args)
+        rows = await self.carnet.liked_by_rows(
+            peer_ids,
+            user_id,
+            like_rating=LIKE_RATING,
+            minimum=ALSO_LIKED_MIN,
+            limit=FOR_YOU_LIMIT,
+            media_type=media_type,
+        )
         items = [(hit_from_row(row), float(row["avg_rating"]), int(row["people"])) for row in rows]
         if not items:
             return [], empty
@@ -1023,86 +771,27 @@ class StorageMixin(QuestMixin):
     # ------------------------------------------------------------------
 
     async def upsert_media(self, guild: discord.Guild | None, hit: MediaHit) -> int:
-        await self.db.execute(
-            """INSERT INTO media (source, source_id, media_type, title, subtitle, year, poster_url, url, overview, genres, extra_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(source, source_id, media_type) DO UPDATE SET
-                 title=excluded.title,
-                 subtitle=excluded.subtitle,
-                 year=excluded.year,
-                 poster_url=excluded.poster_url,
-                 url=excluded.url,
-                 overview=excluded.overview,
-                 genres=excluded.genres,
-                 extra_json=excluded.extra_json""",
-            hit.source,
-            hit.source_id,
-            hit.media_type,
-            hit.title,
-            hit.subtitle,
-            hit.year,
-            hit.poster_url,
-            hit.url,
-            hit.overview,
-            "|".join(hit.genres),
-            json.dumps(hit.extra, ensure_ascii=False),
-        )
-        media_id = await self.lookup_media_id(guild, hit)
-        assert media_id is not None
-        return media_id
+        return await self.carnet.upsert_media(**media_fields(hit))
 
     async def lookup_media_id(self, guild: discord.Guild | None, hit: MediaHit) -> int | None:
-        row = await self.db.fetchone(
-            "SELECT id FROM media WHERE source=? AND source_id=? AND media_type=?",
-            hit.source,
-            hit.source_id,
-            hit.media_type,
-        )
-        return int(row["id"]) if row else None
+        return await self.carnet.media_id(hit.source, hit.source_id, hit.media_type)
 
     async def rated_on_server(self, guild: discord.Guild, identity: tuple[str, str, str]) -> bool:
         """L'œuvre (source, source_id, media_type) a au moins une note d'un membre du serveur."""
-        row = await self.db.fetchone(
-            f"""SELECT 1 AS n FROM media m
-                JOIN reviews r ON r.media_id = m.id
-                {ON_SERVER.format("r")}
-                WHERE m.source=? AND m.source_id=? AND m.media_type=?
-                LIMIT 1""",
-            guild.id,
-            *identity,
-        )
-        return row is not None
+        return await self.carnet.rated_on_server(guild.id, *identity)
 
     async def media_stats(self, guild: discord.Guild, media_id: int | None) -> tuple[float | None, int]:
         """Moyenne et nombre de notes des membres du serveur."""
         if not media_id:
             return None, 0
-        row = await self.db.fetchone(
-            f"""SELECT AVG(r.rating) AS avg_rating, COUNT(*) AS n
-                FROM reviews r {ON_SERVER.format("r")}
-                WHERE r.media_id=?""",
-            guild.id,
-            media_id,
-        )
-        if not row or not row["n"]:
-            return None, 0
-        return float(row["avg_rating"]), int(row["n"])
+        return await self.carnet.media_stats(guild.id, media_id)
 
     async def list_reviews(self, guild: discord.Guild, media_id: int) -> list[Any]:
         """Critiques de l'œuvre par les membres du serveur, les plus récentes d'abord."""
-        return await self.db.fetchall(
-            f"""SELECT r.* FROM reviews r {ON_SERVER.format("r")}
-                WHERE r.media_id=? ORDER BY r.updated_at DESC""",
-            guild.id,
-            media_id,
-        )
+        return await self.carnet.review_rows(guild.id, media_id)
 
     async def get_review(self, guild: discord.Guild | None, user_id: int, media_id: int) -> dict | None:
-        row = await self.db.fetchone(
-            "SELECT * FROM reviews WHERE user_id=? AND media_id=?",
-            user_id,
-            media_id,
-        )
+        row = await self.carnet.review_row(user_id, media_id)
         if row is None:
             return None
         return {
@@ -1132,29 +821,18 @@ class StorageMixin(QuestMixin):
         _avg, count = await self.media_stats(guild, media_id)
         pioneer = count == 0
         new_comment = bool(comment) and (not existing or not existing["comment"])
-        now = int(time.time())
         created = existing is None
-        await self.db.execute(
-            """INSERT INTO reviews (user_id, media_id, rating, comment, experienced_at, spoiler, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(user_id, media_id) DO UPDATE SET
-                 rating=excluded.rating,
-                 comment=excluded.comment,
-                 experienced_at=excluded.experienced_at,
-                 spoiler=excluded.spoiler,
-                 updated_at=excluded.updated_at""",
+        from_bookmark = await self.carnet.is_on_watchlist(user.id, media_id)
+        await self.carnet.upsert_review(
             user.id,
             media_id,
-            rating,
-            comment,
-            experienced_at,
-            int(spoiler),
-            now,
-            now,
+            rating=int(round(rating)),
+            comment=comment,
+            experienced_at=experienced_at,
+            spoiler=spoiler,
             commit=False,
         )
-        from_bookmark = await self.is_on_watchlist(guild, user.id, media_id)
-        await self.remove_watchlist(guild, user.id, media_id)
+        await self.carnet.remove_watchlist(user.id, media_id)  # valide aussi la note
         award = await self.grant_review_xp(
             guild,
             user.id,
@@ -1198,13 +876,7 @@ class StorageMixin(QuestMixin):
             media_id = await self.lookup_media_id(guild, hit)
             if not media_id:
                 return
-            rows = await self.db.fetchall(
-                f"""SELECT w.user_id FROM watchlist w {ON_SERVER.format("w")}
-                    WHERE w.media_id=? AND w.user_id!=?""",
-                guild.id,
-                media_id,
-                user.id,
-            )
+            watchers = await self.carnet.watchers(guild.id, media_id, except_id=user.id)
             skin = await self.star_skin_for(guild, user.id)
             year = f" ({hit.year})" if hit.year else ""
             text = (
@@ -1212,8 +884,7 @@ class StorageMixin(QuestMixin):
                 f"sur **{guild.name}**.\n"
                 f"{format_stars(rating, skin)}  **{format_score(rating)}**"
             )
-            for row in rows:
-                user_id = int(row["user_id"])
+            for user_id in watchers:
                 prefs = await self.get_user_prefs(guild, user_id)
                 if not prefs.bookmark_notify:
                     continue
@@ -1233,9 +904,5 @@ class StorageMixin(QuestMixin):
     async def delete_review(self, guild: discord.Guild | None, user_id: int, hit: MediaHit) -> None:
         media_id = await self.lookup_media_id(guild, hit)
         if media_id:
-            await self.db.execute(
-                "DELETE FROM reviews WHERE user_id=? AND media_id=?",
-                user_id,
-                media_id,
-            )
+            await self.carnet.delete_review(user_id, media_id)
             self._notify_hertz(guild, hit, user_id, None)

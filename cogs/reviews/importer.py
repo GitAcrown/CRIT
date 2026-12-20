@@ -25,7 +25,7 @@ from .constants import logger
 from .providers import MediaHit, _fold, _year_from
 
 if TYPE_CHECKING:
-    from utils import dataio
+    from core import Database
 
     from .providers import MediaCatalog
 
@@ -120,7 +120,7 @@ def _entry(row: dict[str, str]) -> LetterboxdEntry | None:
         title=title,
         year=year,
         rating=_rating_on_10(row),
-        watched=watched if len(watched) == 10 else "",
+        watched=watched if re.fullmatch(r"\d{4}-\d{2}-\d{2}", watched) else "",
         review=_plain(_col(row, "Review", "Critique")),
         logged=_col(row, "Date")[:10],
     )
@@ -283,7 +283,7 @@ ProgressCallback = Callable[[int, int], Awaitable[None]]
 class ImportMixin:
     """Import Letterboxd dans le carnet du membre (base commune)."""
 
-    db: "dataio.ModelDataManager"
+    db: "Database"
     catalog: "MediaCatalog | None"
 
     async def import_letterboxd(
@@ -474,7 +474,7 @@ def _tmdb_movie_id(source: str, media_type: str, source_id: str) -> str:
 class ExportMixin:
     """Export du carnet d'un membre (notes communes à tous les serveurs)."""
 
-    db: "dataio.ModelDataManager"
+    db: "Database"
 
     async def _export_rows(self, user_id: int) -> list:
         return await self.db.fetchall(

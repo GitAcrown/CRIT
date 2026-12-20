@@ -11,10 +11,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils import dataio, pretty
+from core import Carnet, Database
+from utils import pretty
 
 from .constants import NO_PINGS, TYPE_CHOICES, TYPE_META, logger
-from .database import prepare_database
 from .dyn import (
     ANNOUNCE_TTL,
     AnnounceDynButton,
@@ -74,7 +74,8 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.data = dataio.get_instance(self)
+        self.base: Database = None  # type: ignore[assignment]  (ouverte dans cog_load)
+        self.carnet: Carnet = None  # type: ignore[assignment]
         self._http: aiohttp.ClientSession | None = None
         self.catalog: MediaCatalog | None = None  # type: ignore[assignment]
         self._comment_max: dict[int, int] = {}
@@ -86,7 +87,8 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         self._stream_session_reminded: set[tuple[int, int]] = set()
 
     async def cog_load(self) -> None:
-        await asyncio.to_thread(prepare_database, self.data.cog_folder / "data")
+        self.base = await Database.ouvrir()
+        self.carnet = Carnet(self.base)
         config = dict(getattr(self.bot, "config", {}) or {})
         try:
             from dotenv import dotenv_values
@@ -144,7 +146,8 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         if self._http is not None:
             await self._http.close()
             self._http = None
-        await self.data.close_all()
+        if self.base is not None:
+            await self.base.close()
 
     @tasks.loop(seconds=30)
     async def _sweep_fiches(self) -> None:
@@ -210,6 +213,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
     async def on_member_join(self, member: discord.Member) -> None:
         if not member.bot and await self.has_carnet(member.id):
             await self.remember_member(member.guild.id, member.id)
+            await self.remember_users([member])
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:

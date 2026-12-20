@@ -1,0 +1,83 @@
+"""Jetons d'accès à l'API.
+
+Chaque client présente `Authorization: Bearer <jeton>`. La base ne garde que l'empreinte
+SHA-256 du jeton : une fuite de la base ne donne aucun accès.
+
+  · clé de service (user_id NULL) : le bot, accès à tout ;
+  · jeton de membre : ses propres données, celles des membres avec qui il partage un serveur,
+    et les vues des serveurs où il est présent.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import time
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from core import Carnet, Database
+
+PREFIXE = "crit_"
+_bearer = HTTPBearer(auto_error=False, description="Jeton CRIT (clé de service ou jeton de membre)")
+_TRACE_TOUTES = 300  # `last_used_at` n'est réécrit qu'une fois par tranche de 5 min
+
+
+def empreinte(jeton: str) -> str:
+    return hashlib.sha256(jeton.encode()).hexdigest()
+
+
+async def creer_jeton(db: Database, *, user_id: int | None, label: str) -> tuple[int, str]:
+    """Crée un jeton et renvoie (id, jeton en clair) : il ne sera plus jamais affiché."""
+    jeton = PREFIXE + secrets.token_urlsafe(32)
+    jeton_id = await db.execute(
+        "INSERT INTO api_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)",
+        empreinte(jeton),
+        user_id,
+        label,
+        int(time.time()),
+    )
+    return jeton_id, jeton
+
+
+@dataclass(frozen=True)
+class Acces:
+    jeton_id: int
+    user_id: int | None
+
+    @property
+    def service(self) -> bool:
+        return self.user_id is None
+
+    async def peut_voir_membre(self, carnet: Carnet, user_id: int) -> bool:
+        if self.service or self.user_id == user_id:
+            return True
+        return await carnet.share_a_guild(self.user_id, user_id)  # type: ignore[arg-type]
+
+    async def peut_voir_serveur(self, carnet: Carnet, guild_id: int) -> bool:
+        return self.service or await carnet.is_member(guild_id, self.user_id)  # type: ignore[arg-type]
+
+
+_traces: dict[int, float] = {}
+
+
+async def acces(request: Request) -> Acces:
+    """Dépendance FastAPI : le porteur du jeton, ou 401."""
+    creds: HTTPAuthorizationCredentials | None = await _bearer(request)
+    if creds is None or not creds.credentials.startswith(PREFIXE):
+        raise HTTPException(401, "Jeton manquant ou mal formé.", headers={"WWW-Authenticate": "Bearer"})
+    db: Database = request.app.state.db
+    row = await db.fetchone(
+        "SELECT id, user_id FROM api_tokens WHERE token_hash=? AND revoked_at IS NULL",
+        empreinte(creds.credentials),
+    )
+    if row is None:
+        raise HTTPException(401, "Jeton inconnu ou révoqué.", headers={"WWW-Authenticate": "Bearer"})
+    jeton_id = int(row["id"])
+    maintenant = time.time()
+    if maintenant - _traces.get(jeton_id, 0) > _TRACE_TOUTES:
+        _traces[jeton_id] = maintenant
+        await db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", int(maintenant), jeton_id)
+    return Acces(jeton_id, int(row["user_id"]) if row["user_id"] is not None else None)

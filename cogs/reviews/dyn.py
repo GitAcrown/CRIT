@@ -25,7 +25,8 @@ from .providers import MediaHit
 
 logger = logging.getLogger("CRIT.Reviews.Dyn")
 
-DB_PATH = Path(__file__).resolve().parent / "data" / "dyn_fiches.db"
+# État des fiches publiées (propre au bot, éphémère) : à côté du carnet, dans data/.
+DB_PATH = Path(__file__).resolve().parents[2] / "data" / "fiches.db"
 TTL = timedelta(minutes=10)
 ANNOUNCE_TTL = timedelta(hours=6)
 ANNOUNCE_EDIT_WINDOW = timedelta(hours=2)

@@ -30,7 +30,7 @@ from .progress import (
 from .providers import MediaHit
 
 if TYPE_CHECKING:
-    from utils import dataio
+    from core import Database
 
 PARIS = ZoneInfo("Europe/Paris")
 QUEST_SLOTS = 3
@@ -302,7 +302,7 @@ def live_streak(streak: int, last_full_week: str, week: str) -> int:
 class QuestMixin:
     """Quêtes et titres ; s'appuie sur la base commune du carnet (`self.db`)."""
 
-    db: dataio.ModelDataManager
+    db: Database
 
     # -- état ---------------------------------------------------------------
 

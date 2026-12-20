@@ -27,28 +27,50 @@ Chaque commande ouvre un seul message privé : choisir une œuvre y affiche sa f
 
 ## Administration
 
-Commandes propriétaire (préfixe `&`) : `ping`, `restart`, `update` (git pull + redémarrage), `shutdown`, gestion des cogs (`cogs`, `load`, `unload`, `reload`) et synchronisation des slash commands (`sync`).
+Commandes propriétaire (préfixe `&`) : `ping`, `restart`, `update` (git pull + redémarrage du bot et de l'API), `shutdown`, gestion des cogs (`cogs`, `load`, `unload`, `reload`) et synchronisation des slash commands (`sync`).
+
+Sur raspserver, deux services utilisateur (`deploy/`) : `crit-bot` et `crit-api`. Installation ou réinstallation : `deploy/installer.sh` (venv `.venv`, données rangées dans `data/`, services activés). Journaux : `journalctl --user -u crit-bot` / `-u crit-api`.
+
+## API
+
+`api.eigenwe.lt` (Cloudflare Tunnel → `127.0.0.1:8800`). Documentation interactive : `/docs`. En lecture seule pour l'instant : profil, notes, signets, catalogue et fiches d'un serveur, listes communes.
+
+Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent. Les jetons se gèrent sur le serveur :
+
+```
+.venv/bin/python -m api jeton creer --membre <id Discord> Iocast
+.venv/bin/python -m api jeton lister
+.venv/bin/python -m api jeton revoquer <n°>
+```
 
 ## Code
+
+- `core/` — le carnet sans Discord, partagé par le bot et l'API : `schema.py` (schéma versionné et migrations), `db.py` (connexion), `carnet.py` (toutes les requêtes), `progression.py` (courbe d'XP, titres)
+- `api/` — l'API web (FastAPI) : `app.py` (routes), `modeles.py` (réponses), `auth.py` (jetons)
+- `tests/` — schéma et migration, API, parcours du bot sur une vraie base (`python -m pytest`, dépendances dans `requirements-dev.txt`)
 
 `cogs/reviews/` :
 
 - `reviews.py` — le cog : commandes, écouteurs, annonces
-- `storage.py` / `live.py` — accès aux données et suivi des lives (mixins du cog)
-- `database.py` — schéma de `data/carnet.db` et fusion des anciennes bases par serveur
+- `storage.py` / `live.py` — données du carnet côté Discord (via `core`) et suivi des lives (mixins du cog)
 - `providers.py` — catalogues externes ; `links.py` — reconnaissance des liens
 - `wrapped.py` — calculs du CRIT Wrapped (une note importée ne compte que si l'œuvre a été vue dans l'année)
-- `constants.py`, `formatting.py`, `prefs.py`, `progress.py`, `streaming.py` — briques sans Discord
+- `constants.py`, `formatting.py`, `prefs.py`, `progress.py`, `streaming.py` — briques du bot
 - `ui/` — les menus : `base` (socle, onglets, Retour), `fiche` (rendu et messages publics), `session` (fiche privée unique), `actions` (ses boutons), `navigation` (clics sur les messages publics), `streams`, `profile`, `wrapped`, `preferences`, `lists`, `server`, `settings` (config et aide)
 
-Au premier démarrage, les anciennes bases `data/guild_<id>.db` sont fusionnées dans `data/carnet.db` puis rangées dans `data/legacy/` (jamais supprimées). Une même œuvre notée sur deux serveurs garde la note la plus récente ; l'XP des serveurs s'additionne.
+## Données
+
+Tout vit dans `data/` (hors git) : `carnet.db` (le carnet), `fiches.db` (fiches publiées, propre au bot), `sauvegardes/` (copie avant chaque migration), `archives/`.
+
+`carnet.db` a un schéma versionné (`PRAGMA user_version`, migrations dans `core/schema.py`, chacune en une seule transaction) : tables STRICT, clés étrangères actives (supprimer une liste emporte ses œuvres), contraintes sur les valeurs fermées (note entière de 0 à 10, types d'œuvre, dates `AAAA-MM-JJ`). Le bot et l'API ouvrent la même base (WAL) ; le premier qui démarre la migre.
 
 ## Stack
 
 - [discord.py](https://discordpy.readthedocs.io/) — interface Discord (Components V2 / `LayoutView`)
-- aiosqlite — persistance locale
+- [FastAPI](https://fastapi.tiangolo.com/) + uvicorn — l'API web
+- aiosqlite — persistance locale (SQLite)
 - aiohttp — clients TMDB, Steam, Spotify, Open Library
-- python-dotenv — configuration via `.env` (`TOKEN`, `APP_ID`, plus `TMDB_API_KEY`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`)
+- python-dotenv — configuration via `.env` (`TOKEN`, `APP_ID`, `TMDB_API_KEY`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` ; facultatifs : `CRIT_BASE`, `CRIT_API_HOTE`, `CRIT_API_PORT`)
 
 ## Licence
 

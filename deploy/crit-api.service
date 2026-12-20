@@ -1,0 +1,16 @@
+[Unit]
+Description=CRIT (API web, api.eigenwe.lt via Cloudflare Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/CRIT
+# Écoute en local seulement (127.0.0.1:8800) : cloudflared la publie en https.
+ExecStart=%h/CRIT/.venv/bin/python -m api
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

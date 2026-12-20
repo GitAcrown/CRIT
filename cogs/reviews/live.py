@@ -34,14 +34,14 @@ from .ui.streams import StreamPlanDueView, StreamRemindView
 if TYPE_CHECKING:
     from discord.ext import commands
 
-    from utils import dataio
+    from core import Database
 
 
 class LiveMixin:
     """Suivi des lives des membres et des streams planifiés (rattachés au serveur)."""
 
     bot: commands.Bot
-    db: dataio.ModelDataManager
+    db: Database
     catalog: MediaCatalog | None
     _stream_end_tasks: dict[tuple[int, int], asyncio.Task[None]]
     _stream_remind_tasks: dict[tuple[int, int], asyncio.Task[None]]

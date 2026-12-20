@@ -1,0 +1,265 @@
+"""API web de CRIT (FastAPI), en lecture seule pour l'instant.
+
+Documentation interactive : /docs. Toutes les routes /v1 demandent un jeton
+(`Authorization: Bearer crit_…`), sauf /v1/sante.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Annotated, AsyncIterator, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+
+from core import Carnet, Database
+from utils import fuzzy
+
+from . import modeles as m
+from .auth import Acces, acces
+
+TYPES = ("movie", "tv", "game", "album", "track", "book")
+
+
+@asynccontextmanager
+async def _vie(app: FastAPI) -> AsyncIterator[None]:
+    db = await Database.ouvrir()
+    app.state.db = db
+    app.state.carnet = Carnet(db)
+    try:
+        yield
+    finally:
+        await db.close()
+
+
+app = FastAPI(
+    title="CRIT",
+    version="1",
+    summary="Le carnet de critiques de CRIT : notes, signets, listes et catalogues des serveurs.",
+    lifespan=_vie,
+)
+
+
+def carnet(request: Request) -> Carnet:
+    return request.app.state.carnet
+
+
+Porteur = Annotated[Acces, Depends(acces)]
+LeCarnet = Annotated[Carnet, Depends(carnet)]
+Limite = Annotated[int, Query(ge=1, le=200, description="Nombre d'éléments par page")]
+Decalage = Annotated[int, Query(ge=0, description="Éléments à sauter")]
+
+
+async def _membre_visible(porteur: Acces, c: Carnet, user_id: int) -> None:
+    if not await porteur.peut_voir_membre(c, user_id):
+        raise HTTPException(403, "Ce membre ne partage aucun serveur avec vous.")
+
+
+async def _serveur_visible(porteur: Acces, c: Carnet, guild_id: int) -> None:
+    if not await porteur.peut_voir_serveur(c, guild_id):
+        raise HTTPException(403, "Vous n'êtes pas membre de ce serveur.")
+
+
+def _type(valeur: str | None) -> str:
+    if valeur in (None, "", "all"):
+        return "all"
+    if valeur not in TYPES:
+        raise HTTPException(422, f"Type inconnu : {valeur}. Types : {', '.join(TYPES)}.")
+    return valeur
+
+
+# ---------------------------------------------------------------------------------------
+# Général
+# ---------------------------------------------------------------------------------------
+
+@app.get("/v1/sante", tags=["général"])
+async def sante(request: Request) -> m.Sante:
+    """Le service répond et la base est lisible. Sans jeton."""
+    return m.Sante(ok=True, schema_base=await request.app.state.db.version())
+
+
+@app.get("/v1/moi", tags=["général"])
+async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
+    """Qui porte ce jeton, et les serveurs qu'il peut voir."""
+    if porteur.service:
+        return m.Moi(type="service", membre=None, serveurs=[])
+    user_id = porteur.user_id
+    assert user_id is not None
+    users = await c.users([user_id])
+    return m.Moi(
+        type="membre",
+        membre=m.membre(user_id, users),
+        serveurs=[str(g) for g in await c.guild_ids_of(user_id)],
+    )
+
+
+# ---------------------------------------------------------------------------------------
+# Œuvres
+# ---------------------------------------------------------------------------------------
+
+@app.get("/v1/oeuvres", tags=["œuvres"])
+async def chercher_oeuvre(
+    porteur: Porteur,
+    c: LeCarnet,
+    source: str,
+    source_id: str,
+    type: str | None = None,
+) -> list[m.Oeuvre]:
+    """Retrouve une œuvre du carnet par son identifiant de catalogue (ex. `source=tmdb&source_id=603&type=movie`)."""
+    rows = await c.find_media_rows(source=source, source_id=source_id, media_type=type and _type(type))
+    return [m.oeuvre(row) for row in rows]
+
+
+@app.get("/v1/oeuvres/{media_id}", tags=["œuvres"])
+async def oeuvre(porteur: Porteur, c: LeCarnet, media_id: int) -> m.Oeuvre:
+    row = await c.media_row(media_id)
+    if row is None:
+        raise HTTPException(404, "Œuvre inconnue.")
+    return m.oeuvre(row)
+
+
+# ---------------------------------------------------------------------------------------
+# Membres
+# ---------------------------------------------------------------------------------------
+
+@app.get("/v1/membres/{user_id}", tags=["membres"])
+async def profil(porteur: Porteur, c: LeCarnet, user_id: int) -> m.Profil:
+    await _membre_visible(porteur, c, user_id)
+    favoris = []
+    for media_id in await c.favorite_ids(user_id):
+        row = await c.media_row(media_id)
+        if row is not None:
+            favoris.append(m.oeuvre(row))
+    return m.profil(user_id, await c.users([user_id]), await c.xp(user_id), await c.review_counts(user_id), favoris)
+
+
+@app.get("/v1/membres/{user_id}/notes", tags=["membres"])
+async def journal(
+    porteur: Porteur,
+    c: LeCarnet,
+    user_id: int,
+    type: str | None = None,
+    limite: Limite = 50,
+    decalage: Decalage = 0,
+) -> m.Page[m.Note]:
+    """Les notes du membre, des plus récemment modifiées aux plus anciennes."""
+    await _membre_visible(porteur, c, user_id)
+    media_type = _type(type)
+    total = await c.count_journal(user_id, media_type)
+    rows = await c.journal_rows(user_id, media_type, limit=limite, offset=decalage)
+    return m.Page[m.Note](total=total, elements=[m.note(row) for row in rows])
+
+
+@app.get("/v1/membres/{user_id}/notes/{media_id}", tags=["membres"])
+async def note_du_membre(porteur: Porteur, c: LeCarnet, user_id: int, media_id: int) -> m.Note:
+    await _membre_visible(porteur, c, user_id)
+    review = await c.review_row(user_id, media_id)
+    media = await c.media_row(media_id)
+    if review is None or media is None:
+        raise HTTPException(404, "Ce membre n'a pas noté cette œuvre.")
+    row = {**dict(media), **dict(review)}
+    return m.note(row)
+
+
+@app.get("/v1/membres/{user_id}/signets", tags=["membres"])
+async def signets(porteur: Porteur, c: LeCarnet, user_id: int) -> list[m.Signet]:
+    await _membre_visible(porteur, c, user_id)
+    return [m.Signet(oeuvre=m.oeuvre(row), ajoute_le=int(row["added_at"])) for row in await c.watchlist_rows(user_id)]
+
+
+# ---------------------------------------------------------------------------------------
+# Serveurs
+# ---------------------------------------------------------------------------------------
+
+@app.get("/v1/serveurs/{guild_id}/membres", tags=["serveurs"])
+async def membres_du_serveur(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.Membre]:
+    """Les membres du serveur qui ont un carnet."""
+    await _serveur_visible(porteur, c, guild_id)
+    ids = await c.guild_member_ids(guild_id)
+    users = await c.users(ids)
+    return [m.membre(user_id, users) for user_id in ids]
+
+
+@app.get("/v1/serveurs/{guild_id}/catalogue", tags=["serveurs"])
+async def catalogue(
+    porteur: Porteur,
+    c: LeCarnet,
+    guild_id: int,
+    type: str | None = None,
+    membre: int | None = Query(None, description="Seulement les œuvres notées par ce membre"),
+    q: str | None = Query(None, min_length=1, max_length=100, description="Recherche approximative dans les titres"),
+    tri: Literal["recent", "moyenne", "nombre"] = "recent",
+    limite: Limite = 50,
+    decalage: Decalage = 0,
+) -> m.Page[m.EntreeCatalogue]:
+    """Les œuvres notées par les membres du serveur, avec leur moyenne."""
+    await _serveur_visible(porteur, c, guild_id)
+    rows = await c.catalog_rows(guild_id, member_id=membre, media_type=_type(type))
+    if q:
+        rows = fuzzy.finder(q, rows, key=lambda r: f"{r['title']} {r['subtitle']} {r['year'] or ''}")
+    elif tri == "moyenne":
+        rows = sorted(rows, key=lambda r: (-float(r["avg_rating"]), -int(r["n"])))
+    elif tri == "nombre":
+        rows = sorted(rows, key=lambda r: (-int(r["n"]), -float(r["avg_rating"])))
+    else:
+        rows = sorted(rows, key=lambda r: -int(r["latest"] or 0))
+    page = rows[decalage : decalage + limite]
+    return m.Page[m.EntreeCatalogue](
+        total=len(rows),
+        elements=[
+            m.EntreeCatalogue(
+                oeuvre=m.oeuvre(r, media_id=int(r["id"])),
+                moyenne=round(float(r["avg_rating"]), 2),
+                nombre=int(r["n"]),
+                derniere_note=int(r["latest"] or 0),
+            )
+            for r in page
+        ],
+    )
+
+
+@app.get("/v1/serveurs/{guild_id}/oeuvres/{media_id}", tags=["serveurs"])
+async def fiche(porteur: Porteur, c: LeCarnet, guild_id: int, media_id: int) -> m.FicheServeur:
+    """Une œuvre vue depuis le serveur : moyenne et critiques de ses membres."""
+    await _serveur_visible(porteur, c, guild_id)
+    media = await c.media_row(media_id)
+    if media is None:
+        raise HTTPException(404, "Œuvre inconnue.")
+    moyenne, nombre = await c.media_stats(guild_id, media_id)
+    reviews = await c.review_rows(guild_id, media_id)
+    users = await c.users(int(r["user_id"]) for r in reviews)
+    return m.FicheServeur(
+        oeuvre=m.oeuvre(media),
+        moyenne=round(moyenne, 2) if moyenne is not None else None,
+        nombre=nombre,
+        critiques=[m.critique(r, users) for r in reviews],
+    )
+
+
+@app.get("/v1/serveurs/{guild_id}/listes", tags=["serveurs"])
+async def listes(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.ListeResume]:
+    await _serveur_visible(porteur, c, guild_id)
+    rows = await c.list_rows(guild_id)
+    users = await c.users(int(r["owner_id"]) for r in rows)
+    return [m.liste_resume(r, users) for r in rows]
+
+
+@app.get("/v1/serveurs/{guild_id}/listes/{list_id}", tags=["serveurs"])
+async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m.Liste:
+    await _serveur_visible(porteur, c, guild_id)
+    row = await c.list_row(guild_id, list_id)
+    if row is None:
+        raise HTTPException(404, "Liste inconnue sur ce serveur.")
+    items = await c.list_item_rows(list_id)
+    users = await c.users([int(row["owner_id"]), *(int(i["added_by"]) for i in items)])
+    resume = m.liste_resume(row, users)
+    return m.Liste(
+        **resume.model_dump(),
+        oeuvres=[
+            m.ElementListe(
+                oeuvre=m.oeuvre(i),
+                ajoute_par=m.membre(int(i["added_by"]), users),
+                ajoute_le=int(i["added_at"]),
+            )
+            for i in items
+        ],
+    )

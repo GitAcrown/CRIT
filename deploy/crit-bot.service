@@ -1,0 +1,17 @@
+[Unit]
+Description=CRIT (bot Discord)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/CRIT
+ExecStart=%h/CRIT/.venv/bin/python bot.py
+# &restart et &update relancent le processus sur place ; &shutdown l'arrête pour de bon.
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGINT
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

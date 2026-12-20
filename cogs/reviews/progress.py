@@ -1,6 +1,7 @@
 """XP, paliers, skins d'étoiles et affinités de goût.
 
-La liste PROFILE_REWARDS se craft ici. XP_LEVEL_STEP règle la durée des niveaux :
+La liste PROFILE_REWARDS se craft ici. La courbe d'XP et les titres de niveau vivent dans
+`core/progression.py` (partagés avec l'API) : XP_LEVEL_STEP y règle la durée des niveaux,
 le palier 2 vaut ~10 notes sans commentaire (100 XP).
 """
 
@@ -9,6 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from core.progression import (  # noqa: F401  (réexportés pour le reste du bot)
+    LEVEL_TITLES,
+    XP_LEVEL_STEP,
+    level_for_xp,
+    title_for_level,
+    xp_to_reach_level,
+)
 
 from . import emojis as icons
 from .emojis import (
@@ -62,15 +71,6 @@ PROFILE_REWARDS: tuple[ProfileReward, ...] = (
     ProfileReward("legende", "Légende du salon", 12, description="Le goût du serveur."),
 )
 
-LEVEL_TITLES: tuple[tuple[int, str], ...] = (
-    (12, "Légende du salon"),
-    (8, "Référent"),
-    (5, "Critique"),
-    (3, "Chroniqueur"),
-    (2, "Curieux"),
-    (1, "Novice"),
-)
-
 XP_PIONEER = 15
 XP_JOIN = 10
 XP_COMMENT = 10
@@ -78,8 +78,6 @@ XP_UPDATE = 2
 DAILY_CAP = 80
 FULL_AWARDS_PER_DAY = 5
 MIN_AFFINITY_OVERLAP = 3
-# XP pour passer du niveau n au n+1 : STEP * n  → niveau 2 = 100 XP ≈ 10 notes.
-XP_LEVEL_STEP = 100
 DEFAULT_STAR_SKIN = "classique"
 XP_BAR_WIDTH = 10
 
@@ -113,13 +111,6 @@ LEVEL_ICONS = {
     "Référent": "LVL_REFERENT",
     "Légende du salon": "LVL_LEGENDE",
 }
-
-
-def title_for_level(level: int) -> str:
-    for minimum, title in LEVEL_TITLES:
-        if level >= minimum:
-            return title
-    return "Novice"
 
 
 def level_title_label(level: int) -> str:
@@ -311,23 +302,6 @@ def format_xp_bar(into: int, need: int, *, width: int = XP_BAR_WIDTH) -> str:
         if 0 < into < need and filled == width:
             filled = width - 1
     return "█" * filled + "░" * (width - filled)
-
-
-def xp_to_reach_level(level: int) -> int:
-    """XP cumulé nécessaire pour atteindre `level` (le niveau 1 vaut 0)."""
-    if level <= 1:
-        return 0
-    n = level - 1
-    return XP_LEVEL_STEP * n * (n + 1) // 2
-
-
-def level_for_xp(xp: int) -> int:
-    level = 1
-    while xp >= xp_to_reach_level(level + 1):
-        level += 1
-        if level > 99:
-            break
-    return level
 
 
 def level_progress(xp: int) -> tuple[int, int, int, int]:
