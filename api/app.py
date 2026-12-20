@@ -1,4 +1,4 @@
-"""API web de CRIT (FastAPI). Le carnet est en lecture seule pour l'instant.
+"""API web de CRIT (FastAPI). Les écritures de notes sont réservées à leur auteur.
 
 Tout vit sous /api (le reste de crit.eigenwe.lt est gardé pour le site). Documentation
 interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
@@ -87,15 +87,19 @@ async def sante(request: Request) -> m.Sante:
 @v1.get("/moi", tags=["compte"])
 async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
     """Qui porte ce jeton, les serveurs qu'il peut voir et ses moyens de connexion."""
+    porteur.exiger("profile:read")
+    permissions = acces_.permissions_effectives(porteur.permissions)
     if porteur.service:
-        return m.Moi(type="service", membre=None, serveurs=[], identites=[])
+        return m.Moi(type="service", membre=None, serveurs=[], identites=[], permissions=permissions)
     user_id = porteur.user_id
     assert user_id is not None
     users = await c.users([user_id])
     return m.Moi(
         type="membre",
+        permissions=permissions,
         membre=m.membre(user_id, users),
         serveurs=[str(g) for g in await c.guild_ids_of(user_id)],
+        noms_serveurs=await c.guild_names_of(user_id),
         identites=[
             m.Identite(fournisseur=r["provider"], identifiant=r["subject"], liee_le=int(r["created_at"]))
             for r in await acces_.identites_de(c.db, user_id)
@@ -111,18 +115,22 @@ async def mes_jetons(porteur: Porteur, c: LeCarnet) -> list[m.Jeton]:
     return [
         m.Jeton(
             id=int(r["id"]),
+            permissions=acces_.permissions_effectives(r["permissions"]),
             nom=r["label"],
             cree_le=int(r["created_at"]),
             utilise_le=r["last_used_at"],
             actuel=int(r["id"]) == porteur.jeton_id,
         )
         for r in await acces_.jetons_de(c.db, porteur.user_id)  # type: ignore[arg-type]
+        if porteur.permissions is None or int(r["id"]) == porteur.jeton_id
     ]
 
 
 @v1.delete("/moi/jetons/{jeton_id}", tags=["compte"], status_code=204)
 async def revoquer_mon_jeton(porteur: Porteur, c: LeCarnet, jeton_id: int) -> None:
     """Coupe l'accès d'une application (le jeton courant compris : c'est une déconnexion)."""
+    if porteur.permissions is not None and jeton_id != porteur.jeton_id:
+        raise HTTPException(404, "Aucun jeton accessible avec ce numéro.")
     if porteur.service or not await acces_.revoquer_jeton(c.db, jeton_id, user_id=porteur.user_id):
         raise HTTPException(404, "Aucun jeton actif de ce compte avec ce numéro.")
 
@@ -151,7 +159,8 @@ async def demander_appairage(request: Request, c: LeCarnet, demande: m.DemandeAp
     _demandes_par_ip[_ip(request)] = [*recentes, maintenant]
     try:
         nouvelle = await acces_.demander_acces(
-            c.db, demande.client, membre=int(demande.membre) if demande.membre else None
+            c.db, demande.client, membre=int(demande.membre) if demande.membre else None,
+            permissions=demande.permissions,
         )
     except acces_.DemandeRefusee as refus:
         statut, texte = {
@@ -161,6 +170,7 @@ async def demander_appairage(request: Request, c: LeCarnet, demande: m.DemandeAp
         }.get(str(refus), (422, "Demande invalide."))
         raise HTTPException(statut, texte) from None
     return m.Appairage(
+        permissions=list(dict.fromkeys(demande.permissions)),
         code_appareil=nouvelle.secret,
         code=nouvelle.code,
         expire_le=nouvelle.expire_le,
@@ -188,6 +198,36 @@ async def retirer_jeton(c: LeCarnet, retrait: m.RetraitJeton) -> m.EtatAppairage
 
 
 # ---------------------------------------------------------------------------------------
+# Notation
+# ---------------------------------------------------------------------------------------
+
+@v1.put("/moi/notes/{media_id}", tags=["compte"], status_code=204)
+async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.SaisieNote) -> None:
+    """Crée ou modifie sa note sur une œuvre. Préserve le commentaire, la date et le spoiler."""
+    porteur.exiger("reviews:write")
+    if await c.media_row(media_id) is None:
+        raise HTTPException(404, "Œuvre inconnue.")
+    maintenant = int(time.time())
+    # Dérive l'auteur du jeton et vérifie encore sa validité dans l'écriture elle-même.
+    nombre = await c.db.modifier(
+        """INSERT INTO reviews (user_id, media_id, rating, created_at, updated_at)
+           SELECT t.user_id, m.id, ?, ?, ?
+           FROM api_tokens t JOIN media m ON m.id=?
+           WHERE t.id=? AND t.user_id IS NOT NULL AND t.revoked_at IS NULL
+             AND instr(' ' || t.permissions || ' ', ' reviews:write ') > 0
+           ON CONFLICT(user_id, media_id) DO UPDATE SET
+               updated_at=CASE WHEN reviews.rating != excluded.rating THEN excluded.updated_at
+                               ELSE reviews.updated_at END,
+               rating=excluded.rating""",
+        saisie.note, maintenant, maintenant, media_id, porteur.jeton_id,
+    )
+    if not nombre:
+        if await c.media_row(media_id) is None:
+            raise HTTPException(404, "Œuvre inconnue.")
+        raise HTTPException(401, "Jeton révoqué.", headers={"WWW-Authenticate": "Bearer"})
+
+
+# ---------------------------------------------------------------------------------------
 # Œuvres
 # ---------------------------------------------------------------------------------------
 
@@ -200,12 +240,14 @@ async def chercher_oeuvre(
     type: str | None = None,
 ) -> list[m.Oeuvre]:
     """Retrouve une œuvre du carnet par son identifiant de catalogue (ex. `source=tmdb&source_id=603&type=movie`)."""
+    porteur.exiger("catalogue:read")
     rows = await c.find_media_rows(source=source, source_id=source_id, media_type=type and _type(type))
     return [m.oeuvre(row) for row in rows]
 
 
 @v1.get("/oeuvres/{media_id}", tags=["œuvres"])
 async def oeuvre(porteur: Porteur, c: LeCarnet, media_id: int) -> m.Oeuvre:
+    porteur.exiger("catalogue:read")
     row = await c.media_row(media_id)
     if row is None:
         raise HTTPException(404, "Œuvre inconnue.")
@@ -218,6 +260,7 @@ async def oeuvre(porteur: Porteur, c: LeCarnet, media_id: int) -> m.Oeuvre:
 
 @v1.get("/membres/{user_id}", tags=["membres"])
 async def profil(porteur: Porteur, c: LeCarnet, user_id: int) -> m.Profil:
+    porteur.exiger("profile:read")
     await _membre_visible(porteur, c, user_id)
     favoris = []
     for media_id in await c.favorite_ids(user_id):
@@ -237,6 +280,7 @@ async def journal(
     decalage: Decalage = 0,
 ) -> m.Page[m.Note]:
     """Les notes du membre, des plus récemment modifiées aux plus anciennes."""
+    porteur.exiger("reviews:read")
     await _membre_visible(porteur, c, user_id)
     media_type = _type(type)
     total = await c.count_journal(user_id, media_type)
@@ -246,6 +290,7 @@ async def journal(
 
 @v1.get("/membres/{user_id}/notes/{media_id}", tags=["membres"])
 async def note_du_membre(porteur: Porteur, c: LeCarnet, user_id: int, media_id: int) -> m.Note:
+    porteur.exiger("reviews:read")
     await _membre_visible(porteur, c, user_id)
     review = await c.review_row(user_id, media_id)
     media = await c.media_row(media_id)
@@ -257,6 +302,7 @@ async def note_du_membre(porteur: Porteur, c: LeCarnet, user_id: int, media_id: 
 
 @v1.get("/membres/{user_id}/signets", tags=["membres"])
 async def signets(porteur: Porteur, c: LeCarnet, user_id: int) -> list[m.Signet]:
+    porteur.exiger("signets:read")
     await _membre_visible(porteur, c, user_id)
     return [m.Signet(oeuvre=m.oeuvre(row), ajoute_le=int(row["added_at"])) for row in await c.watchlist_rows(user_id)]
 
@@ -268,6 +314,7 @@ async def signets(porteur: Porteur, c: LeCarnet, user_id: int) -> list[m.Signet]
 @v1.get("/serveurs/{guild_id}/membres", tags=["serveurs"])
 async def membres_du_serveur(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.Membre]:
     """Les membres du serveur qui ont un carnet."""
+    porteur.exiger("servers:read")
     await _serveur_visible(porteur, c, guild_id)
     ids = await c.guild_member_ids(guild_id)
     users = await c.users(ids)
@@ -287,6 +334,7 @@ async def catalogue(
     decalage: Decalage = 0,
 ) -> m.Page[m.EntreeCatalogue]:
     """Les œuvres notées par les membres du serveur, avec leur moyenne."""
+    porteur.exiger("servers:read")
     await _serveur_visible(porteur, c, guild_id)
     rows = await c.catalog_rows(guild_id, member_id=membre, media_type=_type(type))
     if q:
@@ -315,6 +363,7 @@ async def catalogue(
 @v1.get("/serveurs/{guild_id}/oeuvres/{media_id}", tags=["serveurs"])
 async def fiche(porteur: Porteur, c: LeCarnet, guild_id: int, media_id: int) -> m.FicheServeur:
     """Une œuvre vue depuis le serveur : moyenne et critiques de ses membres."""
+    porteur.exiger("servers:read")
     await _serveur_visible(porteur, c, guild_id)
     media = await c.media_row(media_id)
     if media is None:
@@ -332,6 +381,7 @@ async def fiche(porteur: Porteur, c: LeCarnet, guild_id: int, media_id: int) -> 
 
 @v1.get("/serveurs/{guild_id}/listes", tags=["serveurs"])
 async def listes(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.ListeResume]:
+    porteur.exiger("lists:read")
     await _serveur_visible(porteur, c, guild_id)
     rows = await c.list_rows(guild_id)
     users = await c.users(int(r["owner_id"]) for r in rows)
@@ -340,6 +390,7 @@ async def listes(porteur: Porteur, c: LeCarnet, guild_id: int) -> list[m.ListeRe
 
 @v1.get("/serveurs/{guild_id}/listes/{list_id}", tags=["serveurs"])
 async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m.Liste:
+    porteur.exiger("lists:read")
     await _serveur_visible(porteur, c, guild_id)
     row = await c.list_row(guild_id, list_id)
     if row is None:

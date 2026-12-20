@@ -210,6 +210,15 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         await self._sync_all_members()
 
     @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self.sync_members(guild)
+
+    @commands.Cog.listener()
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
+        if before.name != after.name:
+            await self.carnet.save_guild_name(after.id, after.name)
+
+    @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
         if not member.bot and await self.has_carnet(member.id):
             await self.remember_member(member.guild.id, member.id)

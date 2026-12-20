@@ -84,6 +84,22 @@ class Carnet:
         rows = await self.db.fetchall("SELECT guild_id FROM members WHERE user_id=?", user_id)
         return [int(row["guild_id"]) for row in rows]
 
+    async def save_guild_name(self, guild_id: int, name: str) -> None:
+        await self.db.execute(
+            """INSERT INTO guilds (guild_id, name) VALUES (?, ?)
+               ON CONFLICT(guild_id) DO UPDATE SET name=excluded.name
+               WHERE guilds.name IS NOT excluded.name""",
+            guild_id, name,
+        )
+
+    async def guild_names_of(self, user_id: int) -> dict[str, str]:
+        rows = await self.db.fetchall(
+            """SELECT g.guild_id, g.name FROM members m JOIN guilds g ON m.guild_id=g.guild_id
+               WHERE m.user_id=? AND g.name IS NOT NULL""",
+            user_id,
+        )
+        return {str(row["guild_id"]): row["name"] for row in rows}
+
     async def share_a_guild(self, left_id: int, right_id: int) -> bool:
         row = await self.db.fetchone(
             """SELECT 1 FROM members a JOIN members b ON a.guild_id = b.guild_id

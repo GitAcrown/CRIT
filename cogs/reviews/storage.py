@@ -138,6 +138,7 @@ class StorageMixin(QuestMixin):
     async def sync_members(self, guild: discord.Guild) -> None:
         """Aligne `members` sur la liste réelle du serveur pour tous les membres du carnet,
         et tient à jour leurs noms et avatars (lus par l'API)."""
+        await self.carnet.save_guild_name(guild.id, guild.name)
         if not guild.chunked:
             return
         present: list[discord.Member] = []

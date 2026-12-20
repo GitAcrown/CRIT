@@ -35,7 +35,7 @@ Sur raspserver, deux services utilisateur (`deploy/`) : `crit-bot` et `crit-api`
 
 ## API
 
-`https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`) ; le reste de `crit.eigenwe.lt` est gardé pour un futur site, sur la même adresse que l'API. Documentation interactive : `/api/docs`. En lecture seule pour l'instant : profil, notes, signets, catalogue et fiches d'un serveur, listes communes.
+`https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`) ; le reste de `crit.eigenwe.lt` est gardé pour un futur site, sur la même adresse que l'API. Documentation interactive : `/api/docs`. L’API expose le profil, les notes, les signets, le catalogue et les listes. Un membre peut aussi noter une œuvre avec un jeton qui l’y autorise.
 
 Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent.
 
@@ -45,7 +45,11 @@ Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit
 2. le membre approuve sur Discord : `/appairer K7F-2QX`, ou **Autoriser** dans le message privé (demain : sur le site) ;
 3. l'application appelle `POST /api/v1/appairage/jeton` avec `{"code_appareil": …}` toutes les 3 s : `en_attente`, puis `accepte` avec le jeton, remis une seule fois (403 refusée, 410 expirée au bout de 10 min).
 
-Chaque application a son jeton ; `/applications` (ou `GET`/`DELETE /api/v1/moi/jetons`) les liste et les retire. Un compte garde ses 10 jetons les plus récents.
+L’application peut préciser les permissions qu’elle demande dans `POST /api/v1/appairage`, par exemple `["profile:read", "catalogue:read", "reviews:read", "servers:read", "reviews:write"]`. Discord affiche ces permissions avant la confirmation. Si le champ est omis, le jeton reçoit les droits de lecture historiques. Les jetons existants conservent leurs droits et ne gagnent pas le droit d’écrire des notes.
+
+**Noter une œuvre.** Envoyer `PUT /api/v1/moi/notes/{media_id}` avec `{"note": 8}` et un jeton membre doté de `reviews:write`. La note est un entier de 0 à 10 et `media_id` désigne une œuvre déjà référencée dans CRIT. L’auteur est celui du jeton. L’API renvoie 204 et conserve le commentaire, la date de visionnage et le réglage de spoiler. Répéter la même note ne crée aucun doublon. Les écritures concurrentes sur la même note suivent l’ordre de validation.
+
+Les nouveaux jetons d’application peuvent consulter et révoquer leur propre accès. Les autres accès se gèrent depuis Discord. Chaque application a son jeton ; `/applications` (ou `GET`/`DELETE /api/v1/moi/jetons`) les liste et les retire. Un compte garde ses 10 jetons les plus récents.
 
 **Comptes** : un compte CRIT est un identifiant (`user_id`). Venu de Discord, c'est l'identifiant Discord ; la table `identities` relie chaque moyen de connexion (Discord aujourd'hui, d'autres demain) à son compte. Un compte créé sans Discord aura un petit identifiant (< 10¹⁵), qui ne peut pas croiser un identifiant Discord.
 

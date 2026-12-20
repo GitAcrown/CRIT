@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.acces import LECTURE, Permission
 
 from core.progression import level_for_xp, title_for_level
 
@@ -120,20 +122,30 @@ class Identite(BaseModel):
 
 class Moi(BaseModel):
     type: Literal["service", "membre"]
+    permissions: list[Permission]
     membre: Membre | None
     serveurs: list[str]
+    noms_serveurs: dict[str, str] = Field(default_factory=dict)
     identites: list[Identite] = Field(description="Moyens de connexion rattachés au compte")
 
 
 class Jeton(BaseModel):
     id: int
+    permissions: list[Permission]
     nom: str
     cree_le: int
     utilise_le: int | None = Field(description="À 5 minutes près")
     actuel: bool = Field(description="Le jeton qui fait cette requête")
 
 
+class SaisieNote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: int = Field(strict=True, ge=0, le=10)
+
+
 class DemandeAppairage(BaseModel):
+    permissions: tuple[Permission, ...] = Field(default=LECTURE, max_length=len(LECTURE) + 1)
     client: str = Field(min_length=1, max_length=60, description="Nom de l'application, ex. « Iocast · PC salon »")
     membre: str | None = Field(
         None,
@@ -143,6 +155,7 @@ class DemandeAppairage(BaseModel):
 
 
 class Appairage(BaseModel):
+    permissions: list[Permission]
     code_appareil: str = Field(description="Secret de l'application : à garder pour retirer le jeton")
     code: str = Field(description="Code court à afficher et à approuver, ex. K7F-2QX")
     expire_le: int

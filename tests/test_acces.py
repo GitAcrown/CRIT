@@ -53,7 +53,7 @@ def test_appairage_accepte(client):
     moi = client.get("/api/v1/moi", headers=entete).json()
     assert moi["membre"]["id"] == str(ALICE)
     jetons = client.get("/api/v1/moi/jetons", headers=entete).json()
-    assert [(j["nom"], j["actuel"]) for j in jetons] == [("Iocast · PC salon", True), ("Iocast", False)]
+    assert [(j["nom"], j["actuel"]) for j in jetons] == [("Iocast · PC salon", True)]
 
     assert client.delete(f"/api/v1/moi/jetons/{jetons[0]['id']}", headers=entete).status_code == 204
     assert client.get("/api/v1/moi", headers=entete).status_code == 401
@@ -126,3 +126,54 @@ def test_identites_et_comptes(client):
     asyncio.run(essai())
     identites = client.get("/api/v1/moi", headers=entete).json()["identites"]
     assert [(i["fournisseur"], i["identifiant"]) for i in identites] == [("discord", str(ALICE)), ("google", "abc")]
+
+
+def test_permissions_et_notation_personnelle(client):
+    api = "/api/v1"
+    note = f"{api}/moi/notes/1"
+    alice = {"Authorization": f"Bearer {client.jetons['alice']}"}
+    service = {"Authorization": f"Bearer {client.jetons['service']}"}
+    assert client.put(note, json={"note": 8}).status_code == 401
+    for entete in (alice, service):
+        assert client.put(note, headers=entete, json={"note": 8}).status_code == 403
+    assert client.post(f"{api}/appairage", json={"client": "Test", "permissions": ["admin"]}).status_code == 422
+
+    permissions = ["profile:read", "reviews:read", "reviews:write"]
+    demande = client.post(f"{api}/appairage", json={"client": "IOCAST", "permissions": permissions}).json()
+    assert demande["permissions"] == permissions
+    assert _decider(client, demande["code"], ALICE, True) == "approved"
+    retrait = client.post(f"{api}/appairage/jeton", json={"code_appareil": demande["code_appareil"]}).json()
+    entete = {"Authorization": f"Bearer {retrait['jeton']}"}
+    assert client.get(f"{api}/moi", headers=entete).json()["permissions"] == permissions
+    assert client.get(f"{api}/oeuvres/1", headers=entete).status_code == 403
+    assert client.get(f"{api}/membres/{BOB}/signets", headers=entete).status_code == 403
+    assert client.get(f"{api}/serveurs/111/catalogue", headers=entete).status_code == 403
+
+    def lire_note(membre, media_id):
+        return client.get(f"{api}/membres/{membre}/notes/{media_id}", headers=entete).json()
+
+    avant = lire_note(ALICE, 1)
+    autre = lire_note(BOB, 1)
+    for charge in ({"note": 8, "user_id": BOB}, {"note": 11}, {"note": True}, {"note": "8"}):
+        assert client.put(note, headers=entete, json=charge).status_code == 422
+    assert lire_note(ALICE, 1) == avant
+    assert client.put(f"{api}/moi/notes/999", headers=entete, json={"note": 8}).status_code == 404
+    assert client.put(note, headers=entete, json={"note": 7}).status_code == 204
+    apres = lire_note(ALICE, 1)
+    assert apres["note"] == 7
+    for champ in ("commentaire", "vu_le", "spoiler", "creee_le"):
+        assert apres[champ] == avant[champ]
+    assert lire_note(BOB, 1) == autre
+    assert client.put(note, headers=entete, json={"note": 7}).status_code == 204
+    assert lire_note(ALICE, 1) == apres
+
+    nouvelle = f"{api}/moi/notes/3"
+    assert client.put(nouvelle, headers=entete, json={"note": 0}).status_code == 204
+    assert lire_note(ALICE, 3)["note"] == 0
+
+    autres_jetons = client.get(f"{api}/moi/jetons", headers=alice).json()
+    ancien = next(j["id"] for j in autres_jetons if j["actuel"])
+    assert client.delete(f"{api}/moi/jetons/{ancien}", headers=entete).status_code == 404
+    jeton = client.get(f"{api}/moi/jetons", headers=entete).json()[0]["id"]
+    assert client.delete(f"{api}/moi/jetons/{jeton}", headers=entete).status_code == 204
+    assert client.put(note, headers=entete, json={"note": 1}).status_code == 401

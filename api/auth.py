@@ -19,7 +19,7 @@ from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from core import Carnet, Database
-from core.acces import PREFIXE_JETON, empreinte
+from core.acces import PREFIXE_JETON, Permission, empreinte, permissions_effectives
 
 _bearer = HTTPBearer(auto_error=False, description="Jeton CRIT (clé de service ou jeton de membre)")
 _TRACE_TOUTES = 300  # `last_used_at` n'est réécrit qu'une fois par tranche de 5 min
@@ -29,10 +29,17 @@ _TRACE_TOUTES = 300  # `last_used_at` n'est réécrit qu'une fois par tranche de
 class Acces:
     jeton_id: int
     user_id: int | None
+    permissions: str | None
 
     @property
     def service(self) -> bool:
         return self.user_id is None
+
+    def exiger(self, permission: Permission) -> None:
+        if permission == "reviews:write" and self.service:
+            raise HTTPException(403, "Un jeton de membre est requis pour noter.")
+        if permission not in permissions_effectives(self.permissions):
+            raise HTTPException(403, f"Permission requise : {permission}.")
 
     async def peut_voir_membre(self, carnet: Carnet, user_id: int) -> bool:
         if self.service or self.user_id == user_id:
@@ -53,7 +60,7 @@ async def acces(request: Request) -> Acces:
         raise HTTPException(401, "Jeton manquant ou mal formé.", headers={"WWW-Authenticate": "Bearer"})
     db: Database = request.app.state.db
     row = await db.fetchone(
-        "SELECT id, user_id FROM api_tokens WHERE token_hash=? AND revoked_at IS NULL",
+        "SELECT id, user_id, permissions FROM api_tokens WHERE token_hash=? AND revoked_at IS NULL",
         empreinte(creds.credentials),
     )
     if row is None:
@@ -63,4 +70,4 @@ async def acces(request: Request) -> Acces:
     if maintenant - _traces.get(jeton_id, 0) > _TRACE_TOUTES:
         _traces[jeton_id] = maintenant
         await db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", int(maintenant), jeton_id)
-    return Acces(jeton_id, int(row["user_id"]) if row["user_id"] is not None else None)
+    return Acces(jeton_id, int(row["user_id"]) if row["user_id"] is not None else None, row["permissions"])

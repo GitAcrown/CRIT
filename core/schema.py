@@ -393,9 +393,20 @@ def _v2(conn: sqlite3.Connection) -> None:
 # Les identifiants Discord (snowflakes) dépassent tous 10^15 ; en dessous : comptes créés sans Discord.
 DISCORD_MIN = 10**15
 
+def _v3(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE api_tokens ADD COLUMN permissions TEXT")
+    conn.execute("ALTER TABLE api_pairings ADD COLUMN permissions TEXT")
+
+
+def _v4(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE guilds ADD COLUMN name TEXT")
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _v1,
     2: _v2,
+    3: _v3,
+    4: _v4,
 }
 VERSION = max(MIGRATIONS)
 

@@ -32,11 +32,13 @@ def _base(bot: commands.Bot) -> Database | None:
 
 def _carte_demande(demande: Any) -> discord.ui.LayoutView:
     nom = discord.utils.escape_markdown(str(demande["label"]))
+    permissions = acces_.permissions_effectives(demande["permissions"] if "permissions" in demande.keys() else None)
+    droits = "\n".join(f"• {acces_.LIBELLES_PERMISSIONS[p]}" for p in permissions)
     texte = (
         f"{TITRE}\n"
         f"**{nom}** demande l'accès à ton carnet CRIT.\n"
         f"Code : `{demande['user_code']}` · il doit être celui affiché par l'application.\n"
-        "Si tu acceptes, elle pourra lire ton carnet et celui des membres de tes serveurs, comme toi.\n"
+        f"**Accès demandés**\n{droits or 'Aucun accès au carnet.'}\n"
         f"-# Ce n'est pas toi qui viens de la lancer ? Refuse. La demande expire <t:{int(demande['expires_at'])}:R>."
     )
     vue = discord.ui.LayoutView(timeout=None)

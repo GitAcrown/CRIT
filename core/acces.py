@@ -16,7 +16,7 @@ import hashlib
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, get_args
 
 from .db import Database
 from .schema import DISCORD_MIN
@@ -28,6 +28,26 @@ DEMANDES_EN_ATTENTE_MAX = 30  # au-delà, plus de nouvelle demande (protection c
 ENTRE_DEMANDES_CIBLEES = 60   # une demande par minute au plus vers un même membre
 JETONS_PAR_COMPTE = 10
 _ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # sans 0/O, 1/I/L : lisible et dictable
+
+
+Permission = Literal[
+    "profile:read", "catalogue:read", "reviews:read", "signets:read",
+    "servers:read", "lists:read", "reviews:write",
+]
+LIBELLES_PERMISSIONS = {
+    "profile:read": "Lire les profils et les informations du compte",
+    "catalogue:read": "Rechercher et consulter les œuvres",
+    "reviews:read": "Lire tes notes et celles des membres de tes serveurs",
+    "signets:read": "Lire tes signets et ceux des membres de tes serveurs",
+    "servers:read": "Lire les catalogues, moyennes et critiques de tes serveurs",
+    "lists:read": "Lire les listes de tes serveurs",
+    "reviews:write": "Créer et modifier tes propres notes sur 10",
+}
+LECTURE = tuple(p for p in get_args(Permission) if p != "reviews:write")
+
+
+def permissions_effectives(valeur: str | None) -> list[Permission]:
+    return list(LECTURE) if valeur is None else valeur.split()
 
 
 def empreinte(secret: str) -> str:
@@ -99,7 +119,8 @@ async def nouveau_compte_interne(db: Database) -> int:
 # Jetons
 # ---------------------------------------------------------------------------------------
 
-async def creer_jeton(db: Database, *, user_id: int | None, label: str, commit: bool = True) -> tuple[int, str]:
+async def creer_jeton(db: Database, *, user_id: int | None, label: str,
+                      permissions: str | None = None, commit: bool = True) -> tuple[int, str]:
     """Crée un jeton et renvoie (id, jeton en clair) : il ne sera plus jamais affiché.
 
     Un compte garde ses JETONS_PAR_COMPTE jetons les plus récents ; les plus anciens sont révoqués.
@@ -107,11 +128,12 @@ async def creer_jeton(db: Database, *, user_id: int | None, label: str, commit: 
     jeton = PREFIXE_JETON + secrets.token_urlsafe(32)
     maintenant = int(time.time())
     jeton_id = await db.execute(
-        "INSERT INTO api_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO api_tokens (token_hash, user_id, label, created_at, permissions) VALUES (?, ?, ?, ?, ?)",
         empreinte(jeton),
         user_id,
         label,
         maintenant,
+        permissions,
         commit=False,
     )
     if user_id is not None:
@@ -131,7 +153,7 @@ async def creer_jeton(db: Database, *, user_id: int | None, label: str, commit: 
 
 async def jetons_de(db: Database, user_id: int) -> list[Any]:
     return await db.fetchall(
-        """SELECT id, label, created_at, last_used_at FROM api_tokens
+        """SELECT id, label, created_at, last_used_at, permissions FROM api_tokens
            WHERE user_id=? AND revoked_at IS NULL ORDER BY id DESC""",
         user_id,
     )
@@ -175,7 +197,9 @@ async def _purger(db: Database) -> None:
     )
 
 
-async def demander_acces(db: Database, label: str, *, membre: int | None = None) -> NouvelleDemande:
+async def demander_acces(
+    db: Database, label: str, *, membre: int | None = None, permissions: tuple[Permission, ...] = LECTURE,
+) -> NouvelleDemande:
     label = " ".join(label.split())[:60]
     if not label:
         raise DemandeRefusee("nom_manquant")
@@ -202,14 +226,15 @@ async def demander_acces(db: Database, label: str, *, membre: int | None = None)
         if await db.fetchone("SELECT 1 FROM api_pairings WHERE user_code=?", code) is None:
             break
     await db.execute(
-        """INSERT INTO api_pairings (device_hash, user_code, label, requested_user_id, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO api_pairings (device_hash, user_code, label, requested_user_id, created_at, expires_at, permissions)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
         empreinte(secret),
         code,
         label,
         cible,
         maintenant,
         maintenant + DUREE_DEMANDE,
+        " ".join(dict.fromkeys(permissions)),
     )
     return NouvelleDemande(secret=secret, code=code, expire_le=maintenant + DUREE_DEMANDE)
 
@@ -261,7 +286,7 @@ async def retirer_jeton(db: Database, secret: str) -> tuple[str, Any | None, str
         return "unknown", row, None  # déjà remis : un second retrait est suspect
     if statut == "denied":
         return "denied", row, None
-    if int(row["expires_at"]) < int(time.time()) and statut == "pending":
+    if int(row["expires_at"]) < int(time.time()):
         return "expired", row, None
     if statut == "pending":
         return "pending", row, None
@@ -270,7 +295,9 @@ async def retirer_jeton(db: Database, secret: str) -> tuple[str, Any | None, str
         courant = await db.fetchone("SELECT status FROM api_pairings WHERE id=?", int(row["id"]))
         if courant is None or courant["status"] != "approved":
             return "unknown", row, None
-        jeton_id, jeton = await creer_jeton(db, user_id=int(row["user_id"]), label=str(row["label"]), commit=False)
+        jeton_id, jeton = await creer_jeton(
+            db, user_id=int(row["user_id"]), label=str(row["label"]), permissions=row["permissions"], commit=False,
+        )
         await db.execute(
             "UPDATE api_pairings SET status='delivered', token_id=? WHERE id=? AND status='approved'",
             jeton_id,

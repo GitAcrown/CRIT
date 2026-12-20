@@ -96,7 +96,8 @@ def test_jeton_obligatoire(client):
 
 def test_moi(client):
     assert client.get("/api/v1/moi", headers=_h(client, "service")).json() == {
-        "type": "service", "membre": None, "serveurs": [], "identites": [],
+        "type": "service", "membre": None, "serveurs": [], "identites": [], "noms_serveurs": {},
+        "permissions": ["profile:read", "catalogue:read", "reviews:read", "signets:read", "servers:read", "lists:read"],
     }
     moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
     assert moi["membre"] == {"id": str(ALICE), "nom": "Alice", "avatar": "https://cdn/a.png"}
@@ -191,3 +192,22 @@ def test_tout_sous_api(client):
     assert client.get("/api/openapi.json").json()["info"]["title"] == "CRIT"
     for libre in ("/v1/sante", "/docs", "/openapi.json", "/"):  # gardés pour le site
         assert client.get(libre).status_code == 404
+
+
+def test_moi_noms_des_serveurs_autorises(client):
+    from core import Carnet
+
+    async def enregistrer():
+        db = await Database.ouvrir(client.app.state.db.chemin)
+        try:
+            carnet = Carnet(db)
+            await carnet.save_guild_name(G1, "Premier nom")
+            await carnet.save_guild_name(G1, "Ciné entre amis")
+            await carnet.save_guild_name(G2, "Serveur privé")
+        finally:
+            await db.close()
+
+    asyncio.run(enregistrer())
+    moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
+    assert moi["serveurs"] == [str(G1)]
+    assert moi["noms_serveurs"] == {str(G1): "Ciné entre amis"}

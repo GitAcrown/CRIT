@@ -59,6 +59,13 @@ class Database:
             await self._conn.commit()
         return rowid
 
+    async def modifier(self, query: str, *args: Any) -> int:
+        """Exécute et valide une écriture, puis renvoie le nombre de lignes modifiées."""
+        async with self._conn.execute(query, args) as cursor:
+            nombre = cursor.rowcount
+        await self._conn.commit()
+        return nombre
+
     async def executemany(self, query: str, args: Iterable[Sequence[Any]], *, commit: bool = True) -> None:
         await self._conn.executemany(query, args)
         if commit:
