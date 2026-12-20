@@ -338,8 +338,64 @@ def _reprendre_reglages_serveurs(conn: sqlite3.Connection) -> None:
         )
 
 
+def _v2(conn: sqlite3.Connection) -> None:
+    """Comptes et moyens de connexion ; demandes d'accès des applications (appairage par code).
+
+    Un compte CRIT est un `user_id` : l'identifiant Discord pour les comptes venus de
+    Discord (tous à ce jour), un petit entier (< DISCORD_MIN) pour un compte créé autrement.
+    `identities` relie chaque moyen de connexion (Discord, plus tard d'autres) à un compte.
+    """
+    conn.execute(
+        """CREATE TABLE identities (
+            provider TEXT NOT NULL CHECK (provider <> ''),
+            subject TEXT NOT NULL CHECK (subject <> ''),
+            user_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (provider, subject)
+        ) STRICT, WITHOUT ROWID"""
+    )
+    conn.execute("CREATE INDEX idx_identities_user ON identities(user_id)")
+    # Tous les comptes connus viennent de Discord : leur identité Discord est leur user_id.
+    conn.execute(
+        """INSERT INTO identities (provider, subject, user_id, created_at)
+           SELECT 'discord', CAST(user_id AS TEXT), user_id, CAST(strftime('%s', 'now') AS INTEGER) FROM (
+               SELECT user_id FROM users UNION SELECT user_id FROM members UNION SELECT user_id FROM reviews
+               UNION SELECT user_id FROM watchlist UNION SELECT user_id FROM profiles
+               UNION SELECT user_id FROM preferences UNION SELECT owner_id FROM shared_lists
+               UNION SELECT user_id FROM api_tokens WHERE user_id IS NOT NULL
+           ) WHERE user_id >= ?""",
+        (DISCORD_MIN,),
+    )
+    # Une application (Iocast…) demande l'accès à un compte ; le membre l'approuve avec le code
+    # court, depuis Discord aujourd'hui, depuis le site demain. Le code secret de l'appareil
+    # n'est gardé qu'en empreinte ; le jeton n'est créé qu'au moment où l'appareil le retire.
+    conn.execute(
+        """CREATE TABLE api_pairings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_hash TEXT NOT NULL UNIQUE,
+            user_code TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL CHECK (label <> ''),
+            requested_user_id INTEGER,
+            user_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'denied', 'delivered')),
+            notified INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            decided_at INTEGER,
+            token_id INTEGER REFERENCES api_tokens(id) ON DELETE SET NULL,
+            CHECK (status = 'pending' OR user_id IS NOT NULL OR status = 'denied')
+        ) STRICT"""
+    )
+    conn.execute("CREATE INDEX idx_api_pairings_notify ON api_pairings(status, notified)")
+
+
+# Les identifiants Discord (snowflakes) dépassent tous 10^15 ; en dessous : comptes créés sans Discord.
+DISCORD_MIN = 10**15
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _v1,
+    2: _v2,
 }
 VERSION = max(MIGRATIONS)
 

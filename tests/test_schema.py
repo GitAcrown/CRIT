@@ -116,6 +116,10 @@ def test_reprise_ancienne_base(tmp_path):
     assert q("SELECT title FROM shared_lists")[0][0] == "Trucs à streamer"
     assert len(q("SELECT * FROM shared_list_items")) == 1
     assert len(q("SELECT * FROM members")) == 3
+    # v2 : chaque membre Discord connu a son compte, d'identifiant égal à son identifiant Discord
+    assert {(r["provider"], r["subject"], r["user_id"]) for r in q("SELECT * FROM identities")} == {
+        ("discord", str(U1), U1), ("discord", str(U2), U2),
+    }
     conn.close()
 
     sauvegardes = list((tmp_path / "sauvegardes").glob("carnet-v0-*.db"))

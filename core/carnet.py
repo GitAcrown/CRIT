@@ -43,7 +43,13 @@ class Carnet:
 
     async def remember_member(self, guild_id: int, user_id: int) -> None:
         await self.db.execute(
-            "INSERT OR IGNORE INTO members (guild_id, user_id) VALUES (?, ?)", guild_id, user_id
+            "INSERT OR IGNORE INTO members (guild_id, user_id) VALUES (?, ?)", guild_id, user_id, commit=False
+        )
+        await self.db.execute(
+            "INSERT OR IGNORE INTO identities (provider, subject, user_id, created_at) VALUES ('discord', ?, ?, ?)",
+            str(user_id),
+            user_id,
+            int(time.time()),
         )
 
     async def forget_member(self, guild_id: int, user_id: int) -> None:
@@ -98,12 +104,19 @@ class Carnet:
     async def save_users(self, users: Iterable[tuple[int, str, str | None]]) -> None:
         """Noms et avatars Discord (user_id, nom, url de l'avatar)."""
         now = int(time.time())
+        liste = list(users)
         await self.db.executemany(
             """INSERT INTO users (user_id, name, avatar_url, updated_at) VALUES (?, ?, ?, ?)
                ON CONFLICT(user_id) DO UPDATE SET
                  name=excluded.name, avatar_url=excluded.avatar_url, updated_at=excluded.updated_at
                WHERE users.name IS NOT excluded.name OR users.avatar_url IS NOT excluded.avatar_url""",
-            [(user_id, name, avatar, now) for user_id, name, avatar in users],
+            [(user_id, name, avatar, now) for user_id, name, avatar in liste],
+            commit=False,
+        )
+        # Un membre Discord a un compte CRIT dont l'identifiant est le sien.
+        await self.db.executemany(
+            "INSERT OR IGNORE INTO identities (provider, subject, user_id, created_at) VALUES ('discord', ?, ?, ?)",
+            [(str(user_id), user_id, now) for user_id, _name, _avatar in liste],
         )
 
     async def users(self, user_ids: Iterable[int]) -> dict[int, Any]:

@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core import Database
-from core.schema import preparer
+from core.schema import VERSION, preparer
 
 G1, G2 = 111, 222
 ALICE, BOB, CAROL = 1001, 1002, 1003  # Alice et Bob sur G1 ; Carol seule sur G2
@@ -60,7 +60,7 @@ def client(tmp_path, monkeypatch):
     conn.close()
 
     from api.app import app
-    from api.auth import creer_jeton
+    from core.acces import creer_jeton
 
     async def jetons() -> dict[str, str]:
         db = await Database.ouvrir(chemin)
@@ -85,7 +85,7 @@ def _h(client, qui: str) -> dict[str, str]:
 
 def test_sante_sans_jeton(client):
     r = client.get("/api/v1/sante")
-    assert r.status_code == 200 and r.json() == {"ok": True, "schema_base": 1}
+    assert r.status_code == 200 and r.json() == {"ok": True, "schema_base": VERSION}
 
 
 def test_jeton_obligatoire(client):
@@ -96,7 +96,7 @@ def test_jeton_obligatoire(client):
 
 def test_moi(client):
     assert client.get("/api/v1/moi", headers=_h(client, "service")).json() == {
-        "type": "service", "membre": None, "serveurs": [],
+        "type": "service", "membre": None, "serveurs": [], "identites": [],
     }
     moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
     assert moi["membre"] == {"id": str(ALICE), "nom": "Alice", "avatar": "https://cdn/a.png"}

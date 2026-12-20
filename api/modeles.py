@@ -112,10 +112,53 @@ class Liste(ListeResume):
     oeuvres: list[ElementListe]
 
 
+class Identite(BaseModel):
+    fournisseur: str = Field(description="Moyen de connexion : discord (d'autres viendront)")
+    identifiant: str
+    liee_le: int
+
+
 class Moi(BaseModel):
     type: Literal["service", "membre"]
     membre: Membre | None
     serveurs: list[str]
+    identites: list[Identite] = Field(description="Moyens de connexion rattachés au compte")
+
+
+class Jeton(BaseModel):
+    id: int
+    nom: str
+    cree_le: int
+    utilise_le: int | None = Field(description="À 5 minutes près")
+    actuel: bool = Field(description="Le jeton qui fait cette requête")
+
+
+class DemandeAppairage(BaseModel):
+    client: str = Field(min_length=1, max_length=60, description="Nom de l'application, ex. « Iocast · PC salon »")
+    membre: str | None = Field(
+        None,
+        pattern=r"^\d{1,20}$",
+        description="Identifiant Discord du membre : il reçoit alors la demande en message privé",
+    )
+
+
+class Appairage(BaseModel):
+    code_appareil: str = Field(description="Secret de l'application : à garder pour retirer le jeton")
+    code: str = Field(description="Code court à afficher et à approuver, ex. K7F-2QX")
+    expire_le: int
+    intervalle: int = Field(description="Secondes à attendre entre deux interrogations")
+    message_prive: bool = Field(description="Le membre a été prévenu par message privé")
+    instructions: str
+
+
+class RetraitJeton(BaseModel):
+    code_appareil: str = Field(min_length=10, max_length=100)
+
+
+class EtatAppairage(BaseModel):
+    etat: Literal["en_attente", "accepte"]
+    jeton: str | None = Field(None, description="Présent une seule fois, quand l'état passe à « accepte »")
+    membre: Membre | None = None
 
 
 class Sante(BaseModel):

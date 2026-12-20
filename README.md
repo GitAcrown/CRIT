@@ -22,6 +22,8 @@ Un message qui n'est qu'un lien TMDB, IMDb, Letterboxd, Steam, Spotify ou Open L
 - `/reglages` — tes préférences (recherche, date, annonces, listes, stream) et l'apparence de tes étoiles, communes à tous les serveurs
 - `/config` — panneau de configuration réservé à la modération (salons d'annonces par type, commentaires)
 - `/help` — aide : commandes et comment noter
+- `/appairer` — connecter une application (Iocast…) à ton carnet avec le code qu'elle affiche
+- `/applications` — les applications connectées à ton carnet, et **Retirer** pour couper l'accès
 
 Chaque commande ouvre un seul message privé : choisir une œuvre y affiche sa fiche, la flèche **←** en haut ramène au menu précédent, et **Au hasard** tire une œuvre dans les signets, une liste ou le catalogue. Sur une fiche publiée dans le salon, utilisable par tous, chaque bouton agit pour la personne qui clique, sans réafficher la fiche : **Noter** ouvre son formulaire, le signet bascule dans ses signets, la liste propose ses listes, **Critiques** lui montre les avis du serveur.
 
@@ -35,19 +37,26 @@ Sur raspserver, deux services utilisateur (`deploy/`) : `crit-bot` et `crit-api`
 
 `https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`) ; le reste de `crit.eigenwe.lt` est gardé pour un futur site, sur la même adresse que l'API. Documentation interactive : `/api/docs`. En lecture seule pour l'instant : profil, notes, signets, catalogue et fiches d'un serveur, listes communes.
 
-Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent. Les jetons se gèrent sur le serveur :
+Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent.
 
-```
-.venv/bin/python -m api jeton creer --membre <id Discord> Iocast
-.venv/bin/python -m api jeton lister
-.venv/bin/python -m api jeton revoquer <n°>
-```
+**Obtenir un jeton (appairage)**, comme une télé connectée :
+
+1. l'application appelle `POST /api/v1/appairage` avec `{"client": "Iocast · PC salon"}` (et `"membre": "<id Discord>"` pour que la demande arrive aussi en message privé) ; elle reçoit `code` (à afficher, ex. `K7F-2QX`) et `code_appareil` (secret, à garder) ;
+2. le membre approuve sur Discord : `/appairer K7F-2QX`, ou **Autoriser** dans le message privé (demain : sur le site) ;
+3. l'application appelle `POST /api/v1/appairage/jeton` avec `{"code_appareil": …}` toutes les 3 s : `en_attente`, puis `accepte` avec le jeton, remis une seule fois (403 refusée, 410 expirée au bout de 10 min).
+
+Chaque application a son jeton ; `/applications` (ou `GET`/`DELETE /api/v1/moi/jetons`) les liste et les retire. Un compte garde ses 10 jetons les plus récents.
+
+**Comptes** : un compte CRIT est un identifiant (`user_id`). Venu de Discord, c'est l'identifiant Discord ; la table `identities` relie chaque moyen de connexion (Discord aujourd'hui, d'autres demain) à son compte. Un compte créé sans Discord aura un petit identifiant (< 10¹⁵), qui ne peut pas croiser un identifiant Discord.
+
+Sur le serveur, pour dépanner : `.venv/bin/python -m api jeton creer --membre <id> NOM`, `jeton lister`, `jeton revoquer <n°>`, et `jeton creer --service NOM` pour une clé de service.
 
 ## Code
 
-- `core/` — le carnet sans Discord, partagé par le bot et l'API : `schema.py` (schéma versionné et migrations), `db.py` (connexion), `carnet.py` (toutes les requêtes), `progression.py` (courbe d'XP, titres)
-- `api/` — l'API web (FastAPI) : `app.py` (routes), `modeles.py` (réponses), `auth.py` (jetons)
-- `tests/` — schéma et migration, API, parcours du bot sur une vraie base (`python -m pytest`, dépendances dans `requirements-dev.txt`)
+- `core/` — le carnet sans Discord, partagé par le bot et l'API : `schema.py` (schéma versionné et migrations), `db.py` (connexion), `carnet.py` (toutes les requêtes), `acces.py` (comptes, jetons, appairage), `progression.py` (courbe d'XP, titres)
+- `api/` — l'API web (FastAPI) : `app.py` (routes), `modeles.py` (réponses), `auth.py` (contrôle d'accès)
+- `cogs/acces/` — `/appairer`, `/applications` et le message privé des demandes d'accès
+- `tests/` — schéma et migrations, API, appairage, parcours du bot sur une vraie base (`python -m pytest`, dépendances dans `requirements-dev.txt`)
 
 `cogs/reviews/` :
 

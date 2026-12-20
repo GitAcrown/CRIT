@@ -1,18 +1,20 @@
-"""API web de CRIT (FastAPI), en lecture seule pour l'instant.
+"""API web de CRIT (FastAPI). Le carnet est en lecture seule pour l'instant.
 
 Tout vit sous /api (le reste de crit.eigenwe.lt est gardé pour le site). Documentation
 interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
-(`Authorization: Bearer crit_…`), sauf /api/v1/sante.
+(`Authorization: Bearer crit_…`), sauf /api/v1/sante et l'appairage (qui sert à en obtenir un).
 """
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import Annotated, AsyncIterator, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 
 from core import Carnet, Database
+from core import acces as acces_
 from utils import fuzzy
 
 from . import modeles as m
@@ -82,11 +84,11 @@ async def sante(request: Request) -> m.Sante:
     return m.Sante(ok=True, schema_base=await request.app.state.db.version())
 
 
-@v1.get("/moi", tags=["général"])
+@v1.get("/moi", tags=["compte"])
 async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
-    """Qui porte ce jeton, et les serveurs qu'il peut voir."""
+    """Qui porte ce jeton, les serveurs qu'il peut voir et ses moyens de connexion."""
     if porteur.service:
-        return m.Moi(type="service", membre=None, serveurs=[])
+        return m.Moi(type="service", membre=None, serveurs=[], identites=[])
     user_id = porteur.user_id
     assert user_id is not None
     users = await c.users([user_id])
@@ -94,7 +96,95 @@ async def moi(porteur: Porteur, c: LeCarnet) -> m.Moi:
         type="membre",
         membre=m.membre(user_id, users),
         serveurs=[str(g) for g in await c.guild_ids_of(user_id)],
+        identites=[
+            m.Identite(fournisseur=r["provider"], identifiant=r["subject"], liee_le=int(r["created_at"]))
+            for r in await acces_.identites_de(c.db, user_id)
+        ],
     )
+
+
+@v1.get("/moi/jetons", tags=["compte"])
+async def mes_jetons(porteur: Porteur, c: LeCarnet) -> list[m.Jeton]:
+    """Les applications qui ont accès au compte (un jeton chacune)."""
+    if porteur.service:
+        raise HTTPException(400, "Une clé de service n'a pas de compte.")
+    return [
+        m.Jeton(
+            id=int(r["id"]),
+            nom=r["label"],
+            cree_le=int(r["created_at"]),
+            utilise_le=r["last_used_at"],
+            actuel=int(r["id"]) == porteur.jeton_id,
+        )
+        for r in await acces_.jetons_de(c.db, porteur.user_id)  # type: ignore[arg-type]
+    ]
+
+
+@v1.delete("/moi/jetons/{jeton_id}", tags=["compte"], status_code=204)
+async def revoquer_mon_jeton(porteur: Porteur, c: LeCarnet, jeton_id: int) -> None:
+    """Coupe l'accès d'une application (le jeton courant compris : c'est une déconnexion)."""
+    if porteur.service or not await acces_.revoquer_jeton(c.db, jeton_id, user_id=porteur.user_id):
+        raise HTTPException(404, "Aucun jeton actif de ce compte avec ce numéro.")
+
+
+# ---------------------------------------------------------------------------------------
+# Appairage d'une application (sans jeton : c'est ainsi qu'on en obtient un)
+# ---------------------------------------------------------------------------------------
+
+_demandes_par_ip: dict[str, list[float]] = {}
+DEMANDES_PAR_IP = 5  # par tranche de 10 minutes
+
+
+def _ip(request: Request) -> str:
+    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+
+
+@v1.post("/appairage", tags=["appairage"], status_code=201)
+async def demander_appairage(request: Request, c: LeCarnet, demande: m.DemandeAppairage) -> m.Appairage:
+    """Une application demande l'accès à un compte. Elle affiche `code`, que le membre approuve
+    (sur Discord : `/appairer CODE`), puis interroge `POST /appairage/jeton` toutes les `intervalle`
+    secondes avec `code_appareil`. Avec `membre`, la demande lui arrive aussi en message privé."""
+    maintenant = time.time()
+    recentes = [t for t in _demandes_par_ip.get(_ip(request), []) if maintenant - t < 600]
+    if len(recentes) >= DEMANDES_PAR_IP:
+        raise HTTPException(429, "Trop de demandes d'accès depuis cette adresse : réessayez dans quelques minutes.")
+    _demandes_par_ip[_ip(request)] = [*recentes, maintenant]
+    try:
+        nouvelle = await acces_.demander_acces(
+            c.db, demande.client, membre=int(demande.membre) if demande.membre else None
+        )
+    except acces_.DemandeRefusee as refus:
+        statut, texte = {
+            "trop_de_demandes": (429, "Trop de demandes en attente : réessayez dans quelques minutes."),
+            "trop_tot": (429, "Une demande vient déjà d'être envoyée à ce membre : attendez une minute."),
+            "membre_inconnu": (404, "Ce membre n'a pas de compte CRIT."),
+        }.get(str(refus), (422, "Demande invalide."))
+        raise HTTPException(statut, texte) from None
+    return m.Appairage(
+        code_appareil=nouvelle.secret,
+        code=nouvelle.code,
+        expire_le=nouvelle.expire_le,
+        intervalle=acces_.INTERVALLE_INTERROGATION,
+        message_prive=demande.membre is not None,
+        instructions=f"Sur Discord, tapez /appairer {nouvelle.code} (ou acceptez le message privé de CRIT).",
+    )
+
+
+@v1.post("/appairage/jeton", tags=["appairage"])
+async def retirer_jeton(c: LeCarnet, retrait: m.RetraitJeton) -> m.EtatAppairage:
+    """Réponse à une demande d'accès : en attente, ou acceptée avec le jeton (remis une seule fois).
+    Refusée : 403 ; expirée : 410 ; inconnue ou déjà remise : 404."""
+    etat, row, jeton = await acces_.retirer_jeton(c.db, retrait.code_appareil)
+    if etat == "pending":
+        return m.EtatAppairage(etat="en_attente")
+    if etat == "delivered" and row is not None and jeton:
+        user_id = int(row["user_id"])
+        return m.EtatAppairage(etat="accepte", jeton=jeton, membre=m.membre(user_id, await c.users([user_id])))
+    if etat == "denied":
+        raise HTTPException(403, "Le membre a refusé l'accès.")
+    if etat == "expired":
+        raise HTTPException(410, "La demande a expiré : recommencez.")
+    raise HTTPException(404, "Demande inconnue ou jeton déjà remis.")
 
 
 # ---------------------------------------------------------------------------------------

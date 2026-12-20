@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 from core import Database
 from core.db import RACINE
 
-from .auth import creer_jeton
+from core.acces import creer_jeton
 
 
 def _date(stamp: int | None) -> str:

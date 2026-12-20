@@ -1,4 +1,4 @@
-"""Jetons d'accès à l'API.
+"""Contrôle d'accès de l'API.
 
 Chaque client présente `Authorization: Bearer <jeton>`. La base ne garde que l'empreinte
 SHA-256 du jeton : une fuite de la base ne donne aucun accès.
@@ -6,12 +6,12 @@ SHA-256 du jeton : une fuite de la base ne donne aucun accès.
   · clé de service (user_id NULL) : le bot, accès à tout ;
   · jeton de membre : ses propres données, celles des membres avec qui il partage un serveur,
     et les vues des serveurs où il est présent.
+
+Plus tard, la session du site (connexion Discord ou autre) donnera le même `Acces`.
 """
 
 from __future__ import annotations
 
-import hashlib
-import secrets
 import time
 from dataclasses import dataclass
 
@@ -19,27 +19,10 @@ from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from core import Carnet, Database
+from core.acces import PREFIXE_JETON, empreinte
 
-PREFIXE = "crit_"
 _bearer = HTTPBearer(auto_error=False, description="Jeton CRIT (clé de service ou jeton de membre)")
 _TRACE_TOUTES = 300  # `last_used_at` n'est réécrit qu'une fois par tranche de 5 min
-
-
-def empreinte(jeton: str) -> str:
-    return hashlib.sha256(jeton.encode()).hexdigest()
-
-
-async def creer_jeton(db: Database, *, user_id: int | None, label: str) -> tuple[int, str]:
-    """Crée un jeton et renvoie (id, jeton en clair) : il ne sera plus jamais affiché."""
-    jeton = PREFIXE + secrets.token_urlsafe(32)
-    jeton_id = await db.execute(
-        "INSERT INTO api_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)",
-        empreinte(jeton),
-        user_id,
-        label,
-        int(time.time()),
-    )
-    return jeton_id, jeton
 
 
 @dataclass(frozen=True)
@@ -66,7 +49,7 @@ _traces: dict[int, float] = {}
 async def acces(request: Request) -> Acces:
     """Dépendance FastAPI : le porteur du jeton, ou 401."""
     creds: HTTPAuthorizationCredentials | None = await _bearer(request)
-    if creds is None or not creds.credentials.startswith(PREFIXE):
+    if creds is None or not creds.credentials.startswith(PREFIXE_JETON):
         raise HTTPException(401, "Jeton manquant ou mal formé.", headers={"WWW-Authenticate": "Bearer"})
     db: Database = request.app.state.db
     row = await db.fetchone(
