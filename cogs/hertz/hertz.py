@@ -34,7 +34,7 @@ from typing import Any
 
 import discord
 from aiohttp import WSMsgType, web
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from cogs.reviews.constants import NO_PINGS, logger as _logger
 
@@ -47,6 +47,8 @@ DELAI_AUTH = 30            # secondes pour s'identifier (ou demander l'accès) a
 DELAI_APPAIRAGE = 300      # le message privé « Autoriser / Refuser » reste valable 5 min
 ENTRE_DEMANDES = 60        # une demande d'accès par minute au plus pour un même compte
 JETONS_PAR_COMPTE = 3
+ATTENTE_LIVE = 600         # une application diffuse avant le Go Live : on réessaie 10 min
+APPLI_ACTIVE = 6 * 3600    # une diffusion d'application sans nouvelles depuis 6 h est considérée finie
 FICHIER = Path("cogs/hertz/data/jetons.json")
 
 _EPISODE = re.compile(r"\b(s\d{1,2}\s*e\d{1,3}|\d{1,2}x\d{2,3}|saison\s*\d+|season\s*\d+|[ée]pisode\s*\d+)\b", re.I)
@@ -178,6 +180,8 @@ class Hertz(commands.Cog):
         self.termines: dict[tuple[int, int], dict[str, Any]] = {}
         self._demandes: dict[int, float] = {}
         self._runner: web.AppRunner | None = None
+        # membre → dernière demande d'une application (Iocast…) qui diffuse sur son Go Live, via l'API
+        self.applis: dict[int, float] = {}
 
     # ------------------------------------------------------------------ cycle de vie
     async def cog_load(self) -> None:
@@ -192,8 +196,10 @@ class Hertz(commands.Cog):
             log.info("Liaison HERTZ à l'écoute sur %s:%s", self.hote, self.port)
         except OSError as exc:
             log.error("Liaison HERTZ impossible sur le port %s : %s", self.port, exc)
+        self._relayer_applis.start()
 
     async def cog_unload(self) -> None:
+        self._relayer_applis.cancel()
         for li in list(self.liaisons):
             if li.appairage:
                 li.appairage.cancel()
@@ -221,7 +227,8 @@ class Hertz(commands.Cog):
     # ------------------------------------------------------------------ utilisé par les lives
     def connecte(self, user_id: int) -> bool:
         """Une régie HERTZ de ce membre est connectée : elle dit elle-même ce qu'il diffuse."""
-        return any(li.user_id == user_id and not li.ws.closed for li in self.liaisons)
+        return any(li.user_id == user_id and not li.ws.closed for li in self.liaisons) or (
+            time.time() - self.applis.get(user_id, 0) < APPLI_ACTIVE)
 
     async def fin_du_live(self, guild: discord.Guild, user_id: int) -> bool:
         """Go Live terminé alors qu'un film HERTZ était lié : sa fiche passe en « à noter » (pas de 2e fiche)."""
@@ -706,6 +713,83 @@ class Hertz(commands.Cog):
             bind_record(wid, message.channel.id, message.id)
         except Exception:
             log.exception("Fiche de fin HERTZ impossible")
+
+
+    # ------------------------------------------------------------------ applications, par l'API
+    # Iocast (et d'autres) disent par l'API ce qui passe sur le Go Live du membre (table app_streams) :
+    # même liaison qu'une régie HERTZ, statut du salon vocal et fiche dans son tchat.
+    @tasks.loop(seconds=5)
+    async def _relayer_applis(self) -> None:
+        reviews = self._reviews()
+        carnet = getattr(reviews, "carnet", None)
+        if carnet is None:
+            return
+        try:
+            demandes = await carnet.pending_app_streams()
+        except Exception:
+            log.exception("Lecture des diffusions d'applications impossible")
+            return
+        for d in demandes:
+            try:
+                await self._diffusion_appli(reviews, carnet, d)
+            except Exception:
+                log.exception("Diffusion d'application impossible (%s)", d["user_id"])
+                await carnet.report_app_stream(int(d["user_id"]), int(d["requested_at"]), "erreur")
+
+    @_relayer_applis.before_loop
+    async def _avant_relais(self) -> None:
+        await self.bot.wait_until_ready()
+
+    def _en_live(self, user_id: int) -> discord.Member | None:
+        """Le membre là où il fait un Go Live, sur n'importe quel serveur du bot."""
+        from cogs.reviews.streaming import member_stream_source
+
+        for guild in self.bot.guilds:
+            membre = guild.get_member(user_id)
+            if membre is not None and member_stream_source(membre) == "voice":
+                return membre
+        return None
+
+    async def _diffusion_appli(self, reviews, carnet, d: Any) -> None:
+        from cogs.reviews.formatting import hit_identity
+        from cogs.reviews.streaming import member_voice_channel_id
+
+        uid, demande = int(d["user_id"]), int(d["requested_at"])
+        miens = [k for k in self.en_cours if k[1] == uid and str(self.en_cours[k]["uid"]).startswith("appli:")]
+        if d["state"] == "fin":
+            self.applis.pop(uid, None)
+            for g, u in miens:
+                await self._terminer(g, u)
+            await carnet.report_app_stream(uid, demande, "termine")
+            return
+        self.applis[uid] = time.time()
+        membre = self._en_live(uid)
+        if membre is None:      # pas encore de Go Live : on réessaie, 10 min au plus
+            await carnet.report_app_stream(uid, demande, "pas_en_live", done=time.time() - demande / 1000 > ATTENTE_LIVE)
+            return
+        guild = membre.guild
+        catalog = getattr(reviews, "catalog", None)
+        trouves = await catalog.tmdb.lookup(str(d["source_id"]), d["media_type"]) if catalog and catalog.tmdb.available else []
+        if not trouves:
+            await carnet.report_app_stream(uid, demande, "introuvable")
+            return
+        hit = trouves[0]
+        salon = member_voice_channel_id(membre) or 0
+        canal = guild.get_channel(salon)
+        lieu = {"guild_name": guild.name, "channel_name": getattr(canal, "name", None)}
+        courant = self.en_cours.get((guild.id, uid))
+        if courant and hit_identity(courant["hit"]) == hit_identity(hit):
+            await carnet.report_app_stream(uid, demande, "lie", **lieu)        # le même film : pas de 2e fiche
+            return
+        for g, u in [k for k in self.en_cours if k[1] == uid]:
+            await self._terminer(g, u)
+        await reviews.set_stream_link(guild, uid, hit, channel_id=salon, source="voice", post_channel_id=0)
+        c = {"uid": f"appli:{d['client']}", "hit": hit, "salon": salon, "channel_id": 0, "message_id": 0}
+        self.en_cours[(guild.id, uid)] = c
+        message = await self._poster_fiche(reviews, guild, uid, hit, salon)
+        if message is not None:
+            c["channel_id"], c["message_id"] = message.channel.id, message.id
+        await carnet.report_app_stream(uid, demande, "lie", **lieu)
 
 
 async def setup(bot: commands.Bot) -> None:

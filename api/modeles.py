@@ -140,6 +140,23 @@ class Jeton(BaseModel):
     actuel: bool = Field(description="Le jeton qui fait cette requête")
 
 
+class DemandeDiffusion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["movie", "tv"]
+    id: str = Field(pattern=r"^[0-9]{1,10}$", description="Identifiant TMDB de ce qui passe, ex. 603")
+    titre: str = Field("", max_length=200, description="Le titre tel que l'application l'affiche")
+
+
+class Diffusion(BaseModel):
+    etat: Literal["aucune", "film", "fin"]
+    en_attente: bool = Field(description="Le bot n'a pas encore fini de la traiter (il réessaie 10 min sans Go Live)")
+    resultat: str | None = Field(None, description="lie · pas_en_live · introuvable · termine")
+    titre: str | None = None
+    serveur: str | None = None
+    salon: str | None = None
+
+
 class SaisieNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

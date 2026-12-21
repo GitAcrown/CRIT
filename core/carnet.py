@@ -128,6 +128,39 @@ class Carnet:
         )
         return rows
 
+    # -- diffusions des applications (Iocast…) sur le Go Live du membre ----------------------
+
+    async def set_app_stream(self, user_id: int, *, client: str, state: str, media_type: str | None = None,
+                             source_id: str | None = None, title: str | None = None) -> int:
+        """Ce que l'application diffuse maintenant (state 'film'), ou la fin ('fin'). Remplace la demande
+        précédente du membre ; le bot la reprend. Renvoie l'horodatage de la demande (ms)."""
+        demande = time.time_ns() // 1_000_000
+        await self.db.execute(
+            """INSERT INTO app_streams (user_id, client, state, media_type, source_id, title, requested_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET client=excluded.client, state=excluded.state,
+                   media_type=excluded.media_type, source_id=excluded.source_id, title=excluded.title,
+                   requested_at=excluded.requested_at, handled_at=NULL, result=NULL, guild_name=NULL, channel_name=NULL""",
+            user_id, client, state, media_type, source_id, title, demande,
+        )
+        return demande
+
+    async def app_stream(self, user_id: int) -> Any:
+        return await self.db.fetchone("SELECT * FROM app_streams WHERE user_id=?", user_id)
+
+    async def pending_app_streams(self) -> list[Any]:
+        """Les demandes que le bot n'a pas encore menées à bout (il les reprend toutes les 5 s)."""
+        return await self.db.fetchall("SELECT * FROM app_streams WHERE handled_at IS NULL ORDER BY requested_at")
+
+    async def report_app_stream(self, user_id: int, requested_at: int, result: str, *, guild_name: str | None = None,
+                                channel_name: str | None = None, done: bool = True) -> None:
+        """Le résultat d'une demande, sans écraser une demande plus récente arrivée entre-temps."""
+        await self.db.execute(
+            """UPDATE app_streams SET result=?, guild_name=?, channel_name=?, handled_at=?
+               WHERE user_id=? AND requested_at=?""",
+            result, guild_name, channel_name, int(time.time()) if done else None, user_id, requested_at,
+        )
+
     async def other_reviews_count(self, media_id: int, user_id: int) -> int:
         """Combien d'autres membres ont noté l'œuvre (0 : ce membre est le pionnier)."""
         row = await self.db.fetchone(

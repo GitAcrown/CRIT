@@ -418,12 +418,33 @@ def _v5(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX review_announces_pending ON review_announces (handled_at)")
 
 
+def _v6(conn: sqlite3.Connection) -> None:
+    # Ce qu'une application (Iocast…) diffuse sur le Go Live de son membre : une ligne par membre, la dernière
+    # demande gagne. Le bot la relaie (statut du salon vocal, fiche dans son tchat) et y écrit le résultat.
+    conn.execute(
+        """CREATE TABLE app_streams (
+            user_id INTEGER PRIMARY KEY,
+            client TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('film', 'fin')),
+            media_type TEXT,
+            source_id TEXT,
+            title TEXT,
+            requested_at INTEGER NOT NULL,
+            handled_at INTEGER,
+            result TEXT,
+            guild_name TEXT,
+            channel_name TEXT
+        ) STRICT"""
+    )
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _v1,
     2: _v2,
     3: _v3,
     4: _v4,
     5: _v5,
+    6: _v6,
 }
 VERSION = max(MIGRATIONS)
 

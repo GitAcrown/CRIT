@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated, AsyncIterator, Literal
+from typing import Annotated, Any, AsyncIterator, Literal
 
 import aiohttp
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -260,6 +260,55 @@ async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.S
         await c.queue_review_announce(
             porteur.user_id, media_id, client=client, updated=avant is not None  # type: ignore[arg-type]
         )
+
+
+# ---------------------------------------------------------------------------------------
+# Diffusion : ce qui passe sur le Go Live du membre
+# ---------------------------------------------------------------------------------------
+
+async def _client(c: Carnet, porteur: Acces) -> str:
+    jeton = await c.db.fetchone("SELECT label FROM api_tokens WHERE id=?", porteur.jeton_id)
+    return str(jeton["label"] if jeton else "").split(" · ")[0].strip() or "une application"
+
+
+def _diffusion(r: Any) -> m.Diffusion:
+    if r is None:
+        return m.Diffusion(etat="aucune", en_attente=False)
+    return m.Diffusion(etat=r["state"], en_attente=r["handled_at"] is None, resultat=r["result"], titre=r["title"],
+                       serveur=r["guild_name"], salon=r["channel_name"])
+
+
+def _membre(porteur: Acces) -> int:
+    if porteur.user_id is None:
+        raise HTTPException(403, "Réservé aux jetons d'un membre.")
+    return porteur.user_id
+
+
+@v1.put("/moi/diffusion", tags=["compte"], status_code=202)
+async def diffuser(porteur: Porteur, c: LeCarnet, demande: m.DemandeDiffusion) -> m.Diffusion:
+    """Le film ou l'épisode qui passe maintenant sur le Go Live du membre. Le bot met son titre en statut du
+    salon vocal et poste sa fiche dans le tchat du salon ; sans Go Live, il réessaie pendant 10 minutes."""
+    porteur.exiger("reviews:write")
+    uid = _membre(porteur)
+    await c.set_app_stream(uid, client=await _client(c, porteur), state="film", media_type=demande.type,
+                           source_id=demande.id, title=" ".join(demande.titre.split()) or None)
+    return _diffusion(await c.app_stream(uid))
+
+
+@v1.delete("/moi/diffusion", tags=["compte"], status_code=202)
+async def finir_diffusion(porteur: Porteur, c: LeCarnet) -> m.Diffusion:
+    """Fin de la diffusion : le statut du salon est retiré, la fiche invite à noter."""
+    porteur.exiger("reviews:write")
+    uid = _membre(porteur)
+    await c.set_app_stream(uid, client=await _client(c, porteur), state="fin")
+    return _diffusion(await c.app_stream(uid))
+
+
+@v1.get("/moi/diffusion", tags=["compte"])
+async def etat_diffusion(porteur: Porteur, c: LeCarnet) -> m.Diffusion:
+    """Où en est la dernière demande : liée à un salon, en attente du Go Live, introuvable…"""
+    porteur.exiger("reviews:write")
+    return _diffusion(await c.app_stream(_membre(porteur)))
 
 
 # ---------------------------------------------------------------------------------------
