@@ -25,7 +25,7 @@ from .constants import (
     ALSO_PUBLIC_PERCENT,
     ANNOUNCE_ROUTE_ALL,
     BAD_RATING,
-    DEFAULT_COMMENT_MAX,
+    COMMENT_MAX,
     FOR_YOU_LIMIT,
     FOR_YOU_MAX_GAP,
     LIKE_RATING,
@@ -33,9 +33,7 @@ from .constants import (
     LIST_EDIT_MODES,
     LIST_TITLE_MAX,
     logger,
-    MAX_COMMENT_MAX,
     MAX_LIST_ITEMS,
-    MIN_COMMENT_MAX,
     NO_PINGS,
     TYPE_META,
 )
@@ -108,7 +106,6 @@ class StorageMixin(QuestMixin):
     bot: commands.Bot
     base: Database
     carnet: Carnet
-    _comment_max: dict[int, int]
     _prefs: dict[int, UserPrefs]
     _known_members: set[tuple[int, int]]
 
@@ -189,23 +186,6 @@ class StorageMixin(QuestMixin):
         elif ANNOUNCE_ROUTE_ALL in routes:
             channel_id = routes[ANNOUNCE_ROUTE_ALL]
         return resolve_guild_text_channel(guild, channel_id)
-
-    def cached_comment_max(self, guild: discord.Guild) -> int:
-        return self._comment_max.get(guild.id, DEFAULT_COMMENT_MAX)
-
-    async def get_comment_max(self, guild: discord.Guild) -> int:
-        cached = self._comment_max.get(guild.id)
-        if cached is not None:
-            return cached
-        value = await self.carnet.comment_max(guild.id) or DEFAULT_COMMENT_MAX
-        value = max(MIN_COMMENT_MAX, min(MAX_COMMENT_MAX, value))
-        self._comment_max[guild.id] = value
-        return value
-
-    async def set_comment_max(self, guild: discord.Guild, value: int) -> None:
-        value = max(MIN_COMMENT_MAX, min(MAX_COMMENT_MAX, int(value)))
-        await self.carnet.set_comment_max(guild.id, value)
-        self._comment_max[guild.id] = value
 
     # ------------------------------------------------------------------
     # Préférences (par membre, communes à tous les serveurs)
@@ -813,8 +793,7 @@ class StorageMixin(QuestMixin):
         experienced_at: str = "",
         spoiler: bool = False,
     ) -> tuple[bool, XpAward]:
-        max_len = await self.get_comment_max(guild)
-        comment = comment.strip()[:max_len]
+        comment = comment.strip()[:COMMENT_MAX]
         media_id = await self.upsert_media(guild, hit)
         await self.remember_member(guild.id, user.id)
         existing = await self.get_review(guild, user.id, media_id)

@@ -248,3 +248,54 @@ def test_ajouter_une_oeuvre_tmdb_pour_la_noter(client):
 
     client.app.state.tmdb = type("Absent", (), {"available": False})()
     assert client.post(route, headers=entete, json={"type": "tv", "id": "1"}).status_code == 503
+
+
+def test_noter_avec_date_commentaire_et_spoiler(client):
+    api = "/api/v1"
+    demande = client.post(f"{api}/appairage", json={
+        "client": "IOCAST", "permissions": ["profile:read", "reviews:read", "reviews:write"]}).json()
+    assert _decider(client, demande["code"], ALICE, True) == "approved"
+    jeton = client.post(f"{api}/appairage/jeton", json={"code_appareil": demande["code_appareil"]}).json()["jeton"]
+    entete = {"Authorization": f"Bearer {jeton}"}
+
+    def lire(media_id):
+        return client.get(f"{api}/membres/{ALICE}/notes/{media_id}", headers=entete).json()
+
+    film, serie = f"{api}/moi/notes/1", f"{api}/moi/notes/2"
+    for charge in ({"note": 8, "vu_le": "2026-13-01"}, {"note": 8, "vu_le": "3000-01-01"}, {"note": 8, "vu_le": "hier"},
+                   {"note": 8, "commentaire": "x" * 281}, {"note": 8, "spoiler": "oui"}):
+        assert client.put(film, headers=entete, json=charge).status_code == 422
+    assert client.put(film, headers=entete, json={"note": 8, "vu_le": "en_cours"}).status_code == 422  # un film
+
+    assert client.put(film, headers=entete, json={
+        "note": 8, "vu_le": "2026-12-20", "commentaire": "  Toujours   aussi bien.  ", "spoiler": True}).status_code == 204
+    note = lire(1)
+    assert (note["note"], note["vu_le"], note["commentaire"], note["spoiler"]) == (8, "2026-12-20", "Toujours aussi bien.", True)
+    # Champs absents : inchangés.
+    assert client.put(film, headers=entete, json={"note": 9}).status_code == 204
+    assert (lire(1)["commentaire"], lire(1)["vu_le"], lire(1)["spoiler"]) == ("Toujours aussi bien.", "2026-12-20", True)
+    # Commentaire vide : effacé.
+    assert client.put(film, headers=entete, json={"note": 9, "commentaire": "", "spoiler": False}).status_code == 204
+    assert (lire(1)["commentaire"], lire(1)["spoiler"]) == ("", False)
+    assert client.put(serie, headers=entete, json={"note": 7, "vu_le": "en_cours"}).status_code == 204
+    assert lire(2)["en_cours"] is True
+
+    # Un nouveau commentaire seul suffit à annoncer.
+    conn = sqlite3.connect(client.app.state.db.chemin)
+    avant = conn.execute("SELECT COUNT(*) FROM review_announces").fetchone()[0]
+    assert client.put(film, headers=entete, json={"note": 9, "commentaire": "Revu.", "annoncer": True}).status_code == 204
+    assert client.put(film, headers=entete, json={"note": 9, "commentaire": "Revu.", "annoncer": True}).status_code == 204
+    assert conn.execute("SELECT COUNT(*) FROM review_announces").fetchone()[0] == avant + 1
+    conn.close()
+
+
+def test_noter_retire_des_signets(client):
+    api = "/api/v1"
+    demande = client.post(f"{api}/appairage", json={
+        "client": "IOCAST", "permissions": ["profile:read", "reviews:write"]}).json()
+    assert _decider(client, demande["code"], BOB, True) == "approved"
+    jeton = client.post(f"{api}/appairage/jeton", json={"code_appareil": demande["code_appareil"]}).json()["jeton"]
+    assert client.put(f"{api}/moi/notes/3", headers={"Authorization": f"Bearer {jeton}"}, json={"note": 6}).status_code == 204
+    conn = sqlite3.connect(client.app.state.db.chemin)
+    assert conn.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (BOB,)).fetchone()[0] == 0
+    conn.close()

@@ -59,11 +59,47 @@ def test_annonce_sur_les_serveurs_du_membre(tmp_path):
                 "updated": True, "experienced_at": "", "spoiler": True, "via": "IOCAST",
             })]
             assert await carnet.take_review_announces() == []
+        finally:
+            await base.close()
 
-            # Bot arrêté plus d'une heure : l'annonce est abandonnée, pas postée en retard.
-            await carnet.queue_review_announce(ALICE, 1, client="IOCAST", updated=True)
-            await base.execute("UPDATE review_announces SET created_at=created_at-7200 WHERE handled_at IS NULL")
-            assert await carnet.take_review_announces() == []
+    asyncio.run(essai())
+
+
+def test_xp_d_une_premiere_note_seulement(tmp_path):
+    """Comme sur Discord : XP d'une première note (pionnier si personne d'autre ne l'a notée),
+    rien pour une modification, ni quête ni succès. L'XP tombe même quand l'annonce est trop vieille."""
+    async def essai() -> None:
+        base = await Database.ouvrir(tmp_path / "carnet.db")
+        carnet = Carnet(base)
+        try:
+            await base.execute(
+                "INSERT INTO media (id, source, source_id, media_type, title) VALUES (1, 'tmdb', '1', 'movie', 'A'), "
+                "(2, 'tmdb', '2', 'movie', 'B')"
+            )
+            await base.execute(
+                "INSERT INTO reviews (user_id, media_id, rating, comment, created_at, updated_at) VALUES (?, 1, 8, '', 0, 0), "
+                "(?, 2, 7, 'Bien.', 0, 0), (?, 2, 5, '', 0, 0)", ALICE, ALICE, 2002,
+            )
+            xp, annonces = [], []
+
+            async def grant_review_xp(guild, user_id, **options):
+                xp.append((guild, user_id, options))
+
+            async def annoncer(event):
+                annonces.append(int(event["media_id"]))
+
+            cog = SimpleNamespace(carnet=carnet, grant_review_xp=grant_review_xp, _announce_app_review=annoncer)
+            cog._app_review_xp = lambda event: Reviews._app_review_xp(cog, event)  # type: ignore[arg-type]
+            await carnet.queue_review_announce(ALICE, 1, client="IOCAST", updated=False)  # personne d'autre
+            await carnet.queue_review_announce(ALICE, 2, client="IOCAST", updated=False)  # déjà notée par 2002
+            await carnet.queue_review_announce(ALICE, 1, client="IOCAST", updated=True)   # modification
+            await base.execute("UPDATE review_announces SET created_at=created_at-7200 WHERE id=2")  # bot arrêté
+            await Reviews._announce_from_apps.coro(cog)  # type: ignore[attr-defined]
+            assert xp == [
+                (None, ALICE, {"created": True, "pioneer": True, "new_comment": False}),
+                (None, ALICE, {"created": True, "pioneer": False, "new_comment": True}),
+            ]
+            assert annonces == [1, 1]  # la note reprise deux heures plus tard n'est pas annoncée
         finally:
             await base.close()
 

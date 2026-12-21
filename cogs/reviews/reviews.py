@@ -46,7 +46,7 @@ from .links import MediaLink, find_media_links, message_is_only_links, pick_fich
 from .importer import MAX_IMPORT_BYTES, ExportMixin, ImportError_, ImportMixin, parse_letterboxd, report_text
 from .live import LiveMixin
 from .prefs import UserPrefs, search_pref_includes
-from .progress import resolve_star_skin, title_for_level
+from .progress import XpAward, resolve_star_skin, title_for_level
 from .providers import MediaCatalog, MediaHit, parse_search_query
 from .storage import StorageMixin
 from .streaming import has_streaming_activity, member_stream_source
@@ -66,6 +66,8 @@ from .ui.quests import QuestsView
 from .ui.settings import HelpView, ReviewsConfigView
 from .ui.streams import StreamBindView, StreamHubView
 
+APP_ANNOUNCE_MAX_AGE = 3600  # une note d'application reprise plus tard n'est plus annoncée
+
 
 # ---------------------------------------------------------------------------
 # Cog
@@ -80,7 +82,6 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         self.carnet: Carnet = None  # type: ignore[assignment]
         self._http: aiohttp.ClientSession | None = None
         self.catalog: MediaCatalog | None = None  # type: ignore[assignment]
-        self._comment_max: dict[int, int] = {}
         self._prefs: dict[int, UserPrefs] = {}
         self._known_members: set[tuple[int, int]] = set()
         self._imports: set[int] = set()  # membres avec un import (Letterboxd, IMDb) en cours
@@ -170,8 +171,8 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
 
     @tasks.loop(seconds=5)
     async def _announce_from_apps(self) -> None:
-        """Notes écrites par une application (Iocast…) : annoncées sur chaque serveur du membre,
-        selon ses réglages d'annonce, comme une note donnée sur Discord."""
+        """Notes écrites par une application (Iocast…) : l'XP d'une première note, comme sur Discord,
+        puis l'annonce sur chaque serveur du membre selon ses réglages. Ni quête ni succès."""
         try:
             pending = await self.carnet.take_review_announces()
         except Exception:
@@ -179,13 +180,33 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
             return
         for event in pending:
             try:
-                await self._announce_app_review(event)
+                await self._app_review_xp(event)
+            except Exception:
+                logger.exception("XP de la note %s impossible", event["id"])
+            try:
+                # Bot arrêté longtemps : l'XP est donnée, l'annonce n'est pas postée en retard.
+                if time.time() - int(event["created_at"]) <= APP_ANNOUNCE_MAX_AGE:
+                    await self._announce_app_review(event)
             except Exception:
                 logger.exception("Annonce de la note %s impossible", event["id"])
 
     @_announce_from_apps.before_loop
     async def _before_announce_from_apps(self) -> None:
         await self.bot.wait_until_ready()
+
+    async def _app_review_xp(self, event: Any) -> XpAward | None:
+        """Première note seulement (une modification ne rapporte rien), avec le bonus du commentaire.
+        Pionnier si personne d'autre n'a noté l'œuvre."""
+        if event["updated"]:
+            return None
+        user_id, media_id = int(event["user_id"]), int(event["media_id"])
+        review = await self.carnet.review_row(user_id, media_id)
+        if review is None:
+            return None  # note retirée entre-temps
+        pioneer = not await self.carnet.other_reviews_count(media_id, user_id)
+        return await self.grant_review_xp(
+            None, user_id, created=True, pioneer=pioneer, new_comment=bool(review["comment"])
+        )
 
     async def _announce_app_review(self, event: Any) -> None:
         user_id, media_id = int(event["user_id"]), int(event["media_id"])
@@ -988,7 +1009,6 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
             self,
             guild,
             announce_channels=await self.get_announce_channels(guild),
-            comment_max=await self.get_comment_max(guild),
             review_count=review_count,
             media_count=media_count,
             api_status=self.catalog.status() if self.catalog else {},

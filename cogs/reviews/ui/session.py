@@ -141,7 +141,6 @@ class FicheView(ReviewsLayout):
         self._build()
 
     async def load_member(self) -> None:
-        await self.cog.get_comment_max(self.guild)
         self.prefs = await self.cog.get_user_prefs(self.guild, self.author_id)
         self.star_skin = await self.cog.star_skin_for(self.guild, self.author_id)
 

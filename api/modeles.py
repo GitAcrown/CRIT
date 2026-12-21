@@ -8,10 +8,12 @@ des nombres en JavaScript. Les dates sont des horodatages Unix en secondes, sauf
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from core import COMMENT_MAX
 from core.acces import LECTURE, Permission
 
 from core.progression import level_for_xp, title_for_level
@@ -142,10 +144,31 @@ class SaisieNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     note: int = Field(strict=True, ge=0, le=10)
+    commentaire: str | None = Field(
+        None, max_length=COMMENT_MAX,
+        description=f"Absent : inchangé. Vide : effacé. {COMMENT_MAX} caractères au plus, comme sur Discord",
+    )
+    spoiler: bool | None = Field(None, strict=True, description="Le commentaire dévoile l'intrigue. Absent : inchangé")
+    vu_le: str | None = Field(
+        None, description="AAAA-MM-JJ (pas dans le futur), ou « en_cours » hors films et morceaux. Absent : inchangé",
+    )
     annoncer: bool = Field(
         False, strict=True,
         description="Annonce la note sur Discord, comme une note donnée depuis le bot (si elle change)",
     )
+
+    @field_validator("vu_le")
+    @classmethod
+    def _date(cls, valeur: str | None) -> str | None:
+        if valeur is None or valeur == "en_cours":
+            return valeur
+        try:
+            jour = date.fromisoformat(valeur)
+        except ValueError:
+            raise ValueError("date attendue au format AAAA-MM-JJ, ou « en_cours »") from None
+        if len(valeur) != 10 or jour > date.today() + timedelta(days=1):  # un jour de marge : fuseaux
+            raise ValueError("date invalide ou dans le futur")
+        return valeur
 
 
 class DemandeOeuvreTmdb(BaseModel):

@@ -210,30 +210,50 @@ async def retirer_jeton(c: LeCarnet, retrait: m.RetraitJeton) -> m.EtatAppairage
 
 @v1.put("/moi/notes/{media_id}", tags=["compte"], status_code=204)
 async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.SaisieNote) -> None:
-    """Crée ou modifie sa note sur une œuvre. Préserve le commentaire, la date et le spoiler."""
+    """Crée ou modifie sa note sur une œuvre. Le commentaire, la date et le spoiler absents de la
+    saisie gardent leur valeur ; envoyés, ils la remplacent (un commentaire vide l'efface)."""
     porteur.exiger("reviews:write")
-    if await c.media_row(media_id) is None:
+    media = await c.media_row(media_id)
+    if media is None:
         raise HTTPException(404, "Œuvre inconnue.")
+    vu_le = saisie.vu_le
+    if vu_le == "en_cours":
+        if media["media_type"] in ("movie", "track"):
+            raise HTTPException(422, "« en_cours » ne vaut que pour une série, un jeu, un album ou un livre.")
+        vu_le = "ongoing"
+    commentaire = " ".join(saisie.commentaire.split()) if saisie.commentaire is not None else None
+    spoiler = int(saisie.spoiler) if saisie.spoiler is not None else None
     avant = await c.review_row(porteur.user_id, media_id) if porteur.user_id is not None else None
     maintenant = int(time.time())
     # Dérive l'auteur du jeton et vérifie encore sa validité dans l'écriture elle-même.
+    # ?1 note · ?2 commentaire · ?3 date · ?4 spoiler (NULL : inchangé) · ?5 maintenant · ?6 œuvre · ?7 jeton
     nombre = await c.db.modifier(
-        """INSERT INTO reviews (user_id, media_id, rating, created_at, updated_at)
-           SELECT t.user_id, m.id, ?, ?, ?
-           FROM api_tokens t JOIN media m ON m.id=?
-           WHERE t.id=? AND t.user_id IS NOT NULL AND t.revoked_at IS NULL
+        """INSERT INTO reviews (user_id, media_id, rating, comment, experienced_at, spoiler, created_at, updated_at)
+           SELECT t.user_id, m.id, ?1, COALESCE(?2, ''), COALESCE(?3, ''), COALESCE(?4, 0), ?5, ?5
+           FROM api_tokens t JOIN media m ON m.id=?6
+           WHERE t.id=?7 AND t.user_id IS NOT NULL AND t.revoked_at IS NULL
              AND instr(' ' || t.permissions || ' ', ' reviews:write ') > 0
            ON CONFLICT(user_id, media_id) DO UPDATE SET
-               updated_at=CASE WHEN reviews.rating != excluded.rating THEN excluded.updated_at
-                               ELSE reviews.updated_at END,
-               rating=excluded.rating""",
-        saisie.note, maintenant, maintenant, media_id, porteur.jeton_id,
+               updated_at=CASE WHEN reviews.rating != ?1 OR reviews.comment != COALESCE(?2, reviews.comment)
+                                    OR reviews.experienced_at != COALESCE(?3, reviews.experienced_at)
+                                    OR reviews.spoiler != COALESCE(?4, reviews.spoiler)
+                               THEN ?5 ELSE reviews.updated_at END,
+               rating=?1,
+               comment=COALESCE(?2, reviews.comment),
+               experienced_at=COALESCE(?3, reviews.experienced_at),
+               spoiler=COALESCE(?4, reviews.spoiler)""",
+        saisie.note, commentaire, vu_le, spoiler, maintenant, media_id, porteur.jeton_id,
     )
     if not nombre:
         if await c.media_row(media_id) is None:
             raise HTTPException(404, "Œuvre inconnue.")
         raise HTTPException(401, "Jeton révoqué.", headers={"WWW-Authenticate": "Bearer"})
-    if saisie.annoncer and (avant is None or int(avant["rating"]) != saisie.note):
+    # Comme sur Discord : noter une œuvre la retire des signets.
+    await c.remove_watchlist(porteur.user_id, media_id)  # type: ignore[arg-type]
+    change = avant is None or int(avant["rating"]) != saisie.note or (
+        commentaire is not None and commentaire != avant["comment"]
+    ) or (spoiler is not None and spoiler != int(avant["spoiler"]))
+    if saisie.annoncer and change:
         jeton = await c.db.fetchone("SELECT label FROM api_tokens WHERE id=?", porteur.jeton_id)
         # « Iocast · PC salon » → « Iocast » : l'annonce nomme l'application, pas l'appareil.
         client = str(jeton["label"] if jeton else "").split(" · ")[0].strip() or "une application"

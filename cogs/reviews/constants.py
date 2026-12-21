@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 
+from core import COMMENT_MAX  # noqa: F401  (réexportée pour le cog)
+
 from .emojis import ALBUM, BOOK, GAME, MOVIE, MUSIC, TV
 
 
@@ -50,13 +52,6 @@ FOR_YOU_LIMIT = 24
 FOR_YOU_MAX_GAP = 3.0
 
 
-DEFAULT_COMMENT_MAX = 280
-
-
-MIN_COMMENT_MAX = 50
-
-
-MAX_COMMENT_MAX = 500
 
 
 JOURNAL_PAGE = 4

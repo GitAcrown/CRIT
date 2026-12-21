@@ -16,6 +16,10 @@ from typing import Any, Iterable
 
 from .db import Database
 
+# Longueur max. d'un commentaire, la même partout (Discord, Iocast, API). La colonne
+# `guilds.comment_max` des anciennes versions n'est plus lue.
+COMMENT_MAX = 280
+
 MEDIA_COLUMNS = (
     "m.source, m.source_id, m.media_type, m.title, m.subtitle, m.year,"
     " m.poster_url, m.url, m.overview, m.genres, m.extra_json"
@@ -110,10 +114,9 @@ class Carnet:
             user_id, media_id, client, int(updated), int(time.time()),
         )
 
-    async def take_review_announces(self, *, max_age: int = 3600) -> list[Any]:
-        """Annonces en attente, marquées prises aussitôt (une seule tentative). Les trop
-        anciennes (bot arrêté longtemps) sont écartées sans être annoncées."""
-        now = int(time.time())
+    async def take_review_announces(self) -> list[Any]:
+        """Notes d'applications en attente, marquées prises aussitôt (une seule tentative).
+        Le bot décide de l'annonce selon leur âge (`created_at`)."""
         rows = await self.db.fetchall(
             "SELECT * FROM review_announces WHERE handled_at IS NULL ORDER BY id"
         )
@@ -121,9 +124,16 @@ class Carnet:
             return []
         await self.db.execute(
             f"UPDATE review_announces SET handled_at=? WHERE id IN ({','.join('?' * len(rows))})",
-            now, *(int(r["id"]) for r in rows),
+            int(time.time()), *(int(r["id"]) for r in rows),
         )
-        return [r for r in rows if now - int(r["created_at"]) <= max_age]
+        return rows
+
+    async def other_reviews_count(self, media_id: int, user_id: int) -> int:
+        """Combien d'autres membres ont noté l'œuvre (0 : ce membre est le pionnier)."""
+        row = await self.db.fetchone(
+            "SELECT COUNT(*) AS n FROM reviews WHERE media_id=? AND user_id<>?", media_id, user_id
+        )
+        return int(row["n"]) if row else 0
 
     async def share_a_guild(self, left_id: int, right_id: int) -> bool:
         row = await self.db.fetchone(
@@ -171,17 +181,6 @@ class Carnet:
     # Réglages du serveur
     # ------------------------------------------------------------------
 
-    async def comment_max(self, guild_id: int) -> int | None:
-        row = await self.db.fetchone("SELECT comment_max FROM guilds WHERE guild_id=?", guild_id)
-        return int(row["comment_max"]) if row and row["comment_max"] else None
-
-    async def set_comment_max(self, guild_id: int, value: int) -> None:
-        await self.db.execute(
-            """INSERT INTO guilds (guild_id, comment_max) VALUES (?, ?)
-               ON CONFLICT(guild_id) DO UPDATE SET comment_max=excluded.comment_max""",
-            guild_id,
-            value,
-        )
 
     async def announce_routes(self, guild_id: int) -> dict[str, int]:
         rows = await self.db.fetchall("SELECT route, channel_id FROM announce_routes WHERE guild_id=?", guild_id)

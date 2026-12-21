@@ -18,7 +18,6 @@ class FauxCog(StorageMixin):
         self.bot = SimpleNamespace(get_cog=lambda nom: None, get_user=lambda uid: None)
         self.base = base
         self.carnet = Carnet(base)
-        self._comment_max = {}
         self._prefs = {}
         self._known_members = set()
 
@@ -99,9 +98,6 @@ def test_parcours_du_bot(tmp_path):
             assert await cog.get_announce_route_ids(guild) == {"movie": 42, "all": 43}
             await cog.set_announce_route(guild, "movie", None)
             assert await cog.get_announce_route_ids(guild) == {"all": 43}
-            await cog.set_comment_max(guild, 300)
-            cog._comment_max.clear()
-            assert await cog.get_comment_max(guild) == 300
 
             # Recommandations et affinités (peu de données : listes vides, sans erreur)
             await cog.also_liked(guild, media_id, viewer_id=ALICE)
@@ -120,6 +116,23 @@ def test_parcours_du_bot(tmp_path):
             await cog.delete_review(guild, BOB, matrix)
             assert await cog.media_stats(guild, media_id) == (8.0, 1)
             await asyncio.sleep(0)  # laisse finir la notification des signets
+        finally:
+            await base.close()
+
+    asyncio.run(essai())
+
+
+def test_commentaire_limite_fixe(tmp_path):
+    """280 caractères partout, sans réglage par serveur."""
+    async def essai() -> None:
+        base = await Database.ouvrir(tmp_path / "carnet.db")
+        cog = FauxCog(base)
+        guild = SimpleNamespace(id=G1, name="Serveur", chunked=True, get_member={}.get)
+        film = MediaHit("tmdb", "550", "movie", "Fight Club", "David Fincher", 1999)
+        try:
+            await cog.upsert_review(guild, _membre(ALICE, "Alice"), film, 7, "x" * 400)
+            media_id = await cog.lookup_media_id(guild, film)
+            assert len((await cog.carnet.review_row(ALICE, media_id))["comment"]) == 280
         finally:
             await base.close()
 

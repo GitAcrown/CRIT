@@ -9,9 +9,6 @@ import discord
 from ..constants import (
     ANNOUNCE_ROUTE_ALL,
     ANNOUNCE_ROUTE_ORDER,
-    DEFAULT_COMMENT_MAX,
-    MAX_COMMENT_MAX,
-    MIN_COMMENT_MAX,
 )
 from ..emojis import ALBUM, BOOK, GAME, MOVIE, MUSIC, SHELF, STAR, TV, XP
 from ..formatting import (
@@ -30,40 +27,6 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-
-class CommentMaxModal(discord.ui.Modal, title="Longueur max. du commentaire"):
-    def __init__(self, view_ref: "ReviewsConfigView"):
-        super().__init__()
-        self._view_ref = view_ref
-        self.length_input = discord.ui.TextInput(
-            label=f"Caractères ({MIN_COMMENT_MAX}-{MAX_COMMENT_MAX})",
-            placeholder=str(DEFAULT_COMMENT_MAX),
-            default=str(view_ref.comment_max),
-            max_length=3,
-        )
-        self.add_item(self.length_input)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        raw = self.length_input.value.strip()
-        if not raw.isdigit() or not (MIN_COMMENT_MAX <= int(raw) <= MAX_COMMENT_MAX):
-            await interaction.followup.send(
-                f"**Erreur ·** Indique un entier entre {MIN_COMMENT_MAX} et {MAX_COMMENT_MAX}.",
-                ephemeral=True,
-            )
-            return
-        await self._view_ref.cog.set_comment_max(self._view_ref.guild, int(raw))
-        await self._view_ref.refresh(interaction)
-
-
-class EditCommentMaxButton(discord.ui.Button):
-    def __init__(self, view_ref: "ReviewsConfigView"):
-        super().__init__(label="Modifier", style=discord.ButtonStyle.secondary)
-        self._view_ref = view_ref
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(CommentMaxModal(self._view_ref))
-
 
 class AnnounceRouteModal(discord.ui.Modal, title="Salon d'annonce"):
     def __init__(self, view_ref: "ReviewsConfigView"):
@@ -188,7 +151,6 @@ class ReviewsConfigView(ReviewsLayout):
         guild: discord.Guild,
         *,
         announce_channels: dict[str, discord.TextChannel],
-        comment_max: int,
         review_count: int,
         media_count: int,
         api_status: dict[str, bool],
@@ -197,7 +159,6 @@ class ReviewsConfigView(ReviewsLayout):
         self.cog = cog
         self.guild = guild
         self.announce_channels = announce_channels
-        self.comment_max = comment_max
         self.review_count = review_count
         self.media_count = media_count
         self.api_status = api_status
@@ -245,11 +206,6 @@ class ReviewsConfigView(ReviewsLayout):
                 ),
                 *remove_row,
                 discord.ui.Separator(),
-                discord.ui.Section(
-                    f"**Commentaire max.**\n{self.comment_max} caractères",
-                    accessory=EditCommentMaxButton(self),
-                ),
-                discord.ui.Separator(),
                 discord.ui.TextDisplay(
                     f"-# {self.review_count} critique(s) · {self.media_count} œuvre(s)\n-# APIs · {apis}"
                 ),
@@ -259,7 +215,6 @@ class ReviewsConfigView(ReviewsLayout):
 
     async def _reload(self) -> None:
         self.announce_channels = await self.cog.get_announce_channels(self.guild)
-        self.comment_max = await self.cog.get_comment_max(self.guild)
         self.review_count, self.media_count = await self.cog.counts(self.guild)
         self.api_status = self.cog.catalog.status() if self.cog.catalog else {}
 

@@ -8,7 +8,7 @@ import discord
 
 from utils import pretty
 
-from ..constants import RATING_MAX
+from ..constants import COMMENT_MAX, RATING_MAX
 from ..emojis import SHARE, TRASH, XP
 from ..formatting import (
     ONGOING,
@@ -277,7 +277,7 @@ def rate_modal_for(parent: Any, user_id: int) -> RateModal:
     prefs = parent.prefs or UserPrefs()
     return RateModal(
         parent,
-        max_comment=parent.cog.cached_comment_max(parent.guild),
+        max_comment=COMMENT_MAX,
         default_rating=existing.get("rating", parent.pending_rating if mine else None),
         default_comment=existing.get("comment") or (parent.pending_comment if mine else ""),
         default_experienced=note_experienced_default(prefs, existing),

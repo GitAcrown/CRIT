@@ -21,7 +21,7 @@ import zipfile
 
 import discord
 
-from .constants import logger
+from .constants import COMMENT_MAX, logger
 from .providers import MediaHit, _fold, _year_from
 
 if TYPE_CHECKING:
@@ -297,7 +297,6 @@ class ImportMixin:
         report = ImportReport(
             source=data.source, skipped=data.skipped, total=len(data.rated) + len(data.watchlist),
         )
-        max_len = await self.get_comment_max(guild)  # type: ignore[attr-defined]
         await self.remember_member(guild.id, user_id)  # type: ignore[attr-defined]
         semaphore = asyncio.Semaphore(MATCH_CONCURRENCY)
         done = 0
@@ -338,7 +337,7 @@ class ImportMixin:
             await self.db.execute(
                 """INSERT INTO reviews (user_id, media_id, rating, comment, experienced_at, spoiler, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(user_id, media_id) DO NOTHING""",
-                user_id, media_id, entry.rating, entry.review[:max_len], entry.watched, stamp, stamp,
+                user_id, media_id, entry.rating, entry.review[:COMMENT_MAX], entry.watched, stamp, stamp,
                 commit=False,
             )
             await self.db.execute(
