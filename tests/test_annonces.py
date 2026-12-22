@@ -24,7 +24,9 @@ def test_ligne_du_bas():
     assert announce_footer_line(nu, "IOCAST") == "**depuis IOCAST**"
 
 
-def test_annonce_sur_les_serveurs_du_membre(tmp_path):
+def test_annonce_sur_les_serveurs_du_membre(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRIT_URL", "https://crit.test/")
+
     async def essai() -> None:
         base = await Database.ouvrir(tmp_path / "carnet.db")
         carnet = Carnet(base)
@@ -59,6 +61,12 @@ def test_annonce_sur_les_serveurs_du_membre(tmp_path):
                 "updated": True, "experienced_at": "", "spoiler": True, "via": "IOCAST",
             })]
             assert await carnet.take_review_announces() == []
+
+            # Depuis le site : la mention mène à la fiche de l'œuvre.
+            await carnet.queue_review_announce(ALICE, 1, client="CRIT Web", updated=False)
+            for event in await carnet.take_review_announces():
+                await Reviews._announce_app_review(cog, event)  # type: ignore[arg-type]
+            assert annonces[1][-1]["via"] == "[CRIT Web](https://crit.test/oeuvre/1)"
         finally:
             await base.close()
 

@@ -1,5 +1,6 @@
 """Ce que le bot sait déjà raconter, pour le site : bilans, quêtes, affinités, suggestions, diffusions, Wrapped."""
 import json
+import logging
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -10,9 +11,10 @@ from fastapi import APIRouter, HTTPException
 from cogs.reviews.constants import (
     ALSO_LIKED_MIN, FOR_YOU_LIMIT, FOR_YOU_MAX_GAP, LIKE_RATING, PARIS_TZ, STREAM_LINK_MAX_AGE,
 )
+from cogs.reviews.formatting import hit_from_row
 from cogs.reviews.progress import MIN_AFFINITY_OVERLAP, agreement_percent
 from cogs.reviews.quests import (
-    QUEST_XP, SEASON_WEEKS, SPECIAL_TITLES, THEME_XP, TITLE_BY_ID, QuestMixin, current_theme,
+    QUEST_XP, SEASON_WEEKS, SPECIAL_TITLES, THEME_XP, TITLE_BY_ID, QuestEvent, QuestMixin, current_theme,
 )
 from cogs.reviews.wrapped import member_wrapped, wrapped_year
 from core import Carnet
@@ -23,16 +25,28 @@ from .carnet_web import Auteur, Base, styles_profils
 from .modeles import TypeOeuvre
 
 router = APIRouter(tags=["vie du carnet"])
+logger = logging.getLogger("crit.api")
 
 
 class Quetes(QuestMixin):
-    """Les quêtes du bot, lues sans Discord."""
+    """Les quêtes du bot, sans Discord : lues, et avancées par ce que le membre fait sur le site."""
 
     def __init__(self, c: Carnet):
         self.carnet, self.db = c, c.db
 
     async def get_user_prefs(self, _guild, uid: int):
         return SimpleNamespace(unlocked_skins=await self.carnet.unlocked_skins(uid))
+
+    async def set_user_prefs(self, _guild, uid: int, *, unlocked_skins) -> None:
+        await self.db.executemany("INSERT OR IGNORE INTO unlocked_skins (user_id, skin) VALUES (?, ?)",
+                                  [(uid, motif) for motif in unlocked_skins])
+
+    async def avancer(self, uid: int, genre: str, media, **faits) -> None:
+        """Un geste du site compte comme le même sur Discord. Il est déjà enregistré : un raté ne l'annule pas."""
+        try:
+            await self.record_quest_event(uid, QuestEvent(genre, hit_from_row(media), **faits))
+        except Exception:
+            logger.exception("Quêtes du membre %s : geste « %s » non compté", uid, genre)
 
 
 def activite(horodatages) -> dict[str, int]:
@@ -162,7 +176,7 @@ async def mes_membres(c: Base, uid: Auteur):
             membre=modeles.membre(qui, users), moi=qui == uid, niveau=niveau, titre=title_for_level(niveau),
             titre_special=await titre_special(c, qui), notes=r["n"], critiques=r["avis"],
             moyenne=round(r["moyenne"], 2), derniere_note=r["vu"],
-            style=styles[qui].model_dump(include={"couleur", "symbole", "forme", "alias"}),
+            style=styles[qui].model_dump(include={"couleur", "symbole", "alias"}),
             affinite=affinite(communs.get(qui, []))))
     return sorted(membres, key=lambda m: (-(m["affinite"] or {"pourcent": -1})["pourcent"], -m["notes"]))
 

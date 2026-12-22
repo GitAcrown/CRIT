@@ -11,6 +11,7 @@ import hashlib
 import os
 import time
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Literal
@@ -20,6 +21,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from cogs.reviews.constants import PARIS_TZ
 from cogs.reviews.providers import MediaCatalog, TMDBClient
 from core import Carnet, Database
 from core import acces as acces_
@@ -259,11 +261,19 @@ async def noter_oeuvre(porteur: Porteur, c: LeCarnet, media_id: int, saisie: m.S
         if await c.media_row(media_id) is None:
             raise HTTPException(404, "Œuvre inconnue.")
         raise HTTPException(401, "Jeton révoqué.", headers={"WWW-Authenticate": "Bearer"})
+    en_signet = await c.is_on_watchlist(porteur.user_id, media_id)  # type: ignore[arg-type]
     # Comme sur Discord : noter une œuvre la retire des signets.
     await c.remove_watchlist(porteur.user_id, media_id)  # type: ignore[arg-type]
     change = avant is None or int(avant["rating"]) != saisie.note or (
         commentaire is not None and commentaire != avant["comment"]
     ) or (spoiler is not None and spoiler != int(avant["spoiler"]))
+    if porteur.web:
+        # Le site compte comme Discord pour les quêtes ; les applications (Iocast…), non.
+        autres = await c.other_reviews_count(media_id, porteur.user_id)  # type: ignore[arg-type]
+        await vie_web.Quetes(c).avancer(
+            porteur.user_id, "review", media, created=avant is None, pioneer=autres == 0,  # type: ignore[arg-type]
+            new_comment=bool(commentaire) and not (avant and avant["comment"]),
+            from_bookmark=en_signet, others_rated=autres)
     if saisie.annoncer and change:
         jeton = await c.db.fetchone("SELECT label FROM api_tokens WHERE id=?", porteur.jeton_id)
         # « Iocast · PC salon » → « Iocast » : l'annonce nomme l'application, pas l'appareil.
@@ -529,12 +539,30 @@ async def page_auteur(c: LeCarnet, cle: str, decalage: Decalage = 0):
 
 @v1.get("/fil", tags=["public"])
 async def fil(c: LeCarnet, limite: Limite = 12, decalage: Decalage = 0) -> list[Publication]:
+    return await _publications(c, "trim(r.comment) <> '' ORDER BY r.updated_at DESC, r.id DESC LIMIT ? OFFSET ?", limite, decalage)
+
+
+@v1.get("/public/jour/{jour}", tags=["public"])
+async def jour_public(c: LeCarnet, jour: date, profil: str | None = None) -> list[Publication]:
+    """Ce qui a été noté pour la première fois ce jour-là (heure de Paris), par tous ou par un membre."""
+    debut = datetime.combine(jour, datetime.min.time(), PARIS_TZ)
+    fin = datetime.combine(jour + timedelta(days=1), datetime.min.time(), PARIS_TZ)
+    bornes = (int(debut.timestamp()), int(fin.timestamp()))
+    ordre = "ORDER BY r.created_at DESC, r.id DESC LIMIT 200"
+    if profil is None:
+        return await _publications(c, "r.created_at>=? AND r.created_at<? " + ordre, *bornes)
+    users = await c.db.fetchall("SELECT user_id FROM users")
+    uid = next((u["user_id"] for u in users if m.cle_profil(u["user_id"]) == profil), None)
+    if uid is None:
+        raise HTTPException(404, "Profil introuvable.")
+    return await _publications(c, "r.created_at>=? AND r.created_at<? AND r.user_id=? " + ordre, *bornes, uid)
+
+
+async def _publications(c: Carnet, condition: str, *args: Any) -> list[Publication]:
     rows = await c.db.fetchall(
-        """SELECT r.user_id, r.media_id, u.name, p.star_skin, r.rating, r.comment, r.spoiler, r.updated_at
-           FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id LEFT JOIN preferences p ON p.user_id=r.user_id
-           WHERE trim(r.comment) <> ''
-           ORDER BY r.updated_at DESC, r.id DESC LIMIT ? OFFSET ?""", limite, decalage,
-    )
+        f"""SELECT r.user_id, r.media_id, u.name, p.star_skin, r.rating, r.comment, r.spoiler, r.updated_at
+            FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id LEFT JOIN preferences p ON p.user_id=r.user_id
+            WHERE {condition}""", *args)
     if not rows:
         return []
     works = await _fiches_publiques(c, list({r["media_id"] for r in rows}))
@@ -699,14 +727,25 @@ def _version() -> str:
     return hashlib.sha256(repr(etat).encode()).hexdigest()[:10]
 
 
+# Nom et couleur de chaque type, ceux du site.
+APERCUS = {
+    "movie": ("Film", "#88beff"), "tv": ("Série", "#baa1ff"), "game": ("Jeu", "#b0df78"),
+    "album": ("Album", "#ff975c"), "track": ("Morceau", "#ffa3e3"), "book": ("Livre", "#ffe282"),
+}
+
+
 def _page(titre: str = "CRIT", description: str = "Le carnet de critiques de la communauté.",
-          image: str | None = None) -> HTMLResponse:
-    """La page unique du site, avec de quoi afficher un bel aperçu quand on colle son lien sur Discord."""
-    metas = [("og:site_name", "CRIT"), ("og:title", titre), ("og:description", description)]
+          image: str | None = None, *, large: bool = False, couleur: str | None = None) -> HTMLResponse:
+    """La page unique du site, avec de quoi afficher un bel aperçu quand on colle son lien sur Discord.
+    `large` : image en grand sous le texte, sinon en vignette. `couleur` : la barre de l'aperçu."""
+    metas = [("og:site_name", "CRIT"), ("og:type", "website"), ("og:title", titre), ("og:description", description)]
     if image and image.startswith("https://"):
         metas += [("og:image", image)]
     html = "".join(f'<meta property="{cle}" content="{escape(valeur)}">' for cle, valeur in metas)
+    html += f'<meta name="twitter:card" content="{"summary_large_image" if large else "summary"}">'
     page = (WEB / "index.html").read_text(encoding="utf-8")
+    if couleur:
+        page = page.replace('name="theme-color" content="#08090a"', f'name="theme-color" content="{escape(couleur)}"')
     # Cloudflare fait garder le code plusieurs heures aux navigateurs : son adresse change avec lui.
     version = _version()
     for fichier in ("/crit.css", "/js/app.js"):
@@ -728,27 +767,41 @@ async def page_site() -> HTMLResponse:
     return _page()
 
 
-async def page_oeuvre(c: LeCarnet, media_id: int) -> HTMLResponse:
+def _pour_apercu(request: Request, couleur: str) -> str | None:
+    """Discord tire la barre de l'aperçu de `theme-color`, qui teinte aussi le navigateur des téléphones :
+    seul son robot reçoit la couleur."""
+    return couleur if "discordbot" in request.headers.get("user-agent", "").lower() else None
+
+
+async def page_oeuvre(request: Request, c: LeCarnet, media_id: int) -> HTMLResponse:
     row = await c.db.fetchone(
-        """SELECT m.title, m.year, m.poster_url, AVG(r.rating) AS moyenne, COUNT(*) AS n
+        """SELECT m.title, m.subtitle, m.year, m.genres, m.media_type, m.poster_url, AVG(r.rating) AS moyenne, COUNT(*) AS n
            FROM media m JOIN reviews r ON r.media_id=m.id WHERE m.id=? GROUP BY m.id""", media_id)
     if row is None:
         return _page()
     avis = await c.db.fetchone(
         """SELECT r.rating, r.comment, u.name FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id
            WHERE r.media_id=? AND r.comment != '' AND r.spoiler=0 ORDER BY r.updated_at DESC LIMIT 1""", media_id)
-    texte = f"{row['moyenne']:.1f}/10 · {row['n']} note{'s' if row['n'] > 1 else ''}".replace(".", ",")
+    nom, couleur = APERCUS[row["media_type"]]
+    pleines = int(row["moyenne"] / 2 + 0.5)
+    moyenne = f"{row['moyenne']:.1f}".replace(".", ",")
+    genres = ", ".join([g for g in (row["genres"] or "").split("|") if g][:3])
+    texte = (f"{'★' * pleines}{'☆' * (5 - pleines)}  {moyenne}/10, {row['n']} note{'s' if row['n'] > 1 else ''}\n"
+             + " · ".join(p for p in (nom, row["subtitle"], genres) if p))
     if avis:
-        texte += f"\n« {avis['comment']} » {avis['name'] or 'Membre CRIT'}, {avis['rating']}/10"
-    return _page(row["title"] + (f" ({row['year']})" if row["year"] else ""), texte, row["poster_url"])
+        texte += f"\n\n« {avis['comment']} »\n{avis['name'] or 'Membre CRIT'}, {avis['rating']}/10"
+    # Une affiche debout va en vignette ; l'image d'un jeu, large, sous le texte.
+    return _page(row["title"] + (f" ({row['year']})" if row["year"] else ""), texte, row["poster_url"],
+                 large=row["media_type"] == "game", couleur=_pour_apercu(request, couleur))
 
 
-async def page_membre(c: LeCarnet, cle: str) -> HTMLResponse:
+async def page_membre(request: Request, c: LeCarnet, cle: str) -> HTMLResponse:
     for u in await c.db.fetchall("SELECT user_id, name FROM users"):
         if m.cle_profil(u["user_id"]) == cle:
             style = await carnet_web.style_profil(c, u["user_id"])
             n = await c.count_journal(u["user_id"])
-            return _page(style.alias or u["name"] or "Membre CRIT", style.signature or f"{n} note{'s' if n > 1 else ''} sur CRIT.")
+            return _page(style.alias or u["name"] or "Membre CRIT", style.signature or f"{n} note{'s' if n > 1 else ''} sur CRIT.",
+                         couleur=_pour_apercu(request, style.couleur))
     return _page()
 
 

@@ -40,6 +40,11 @@ async def oeuvre(c: Carnet, media_id: int):
     return row
 
 
+async def avancer_quetes(c: Carnet, uid: int, genre: str, media) -> None:
+    from .vie_web import Quetes  # vie_web dépend de ce module
+    await Quetes(c).avancer(uid, genre, media)
+
+
 @router.get("/moi/carnet/{media_id}")
 async def etat(c: Base, uid: Auteur, media_id: int):
     note = await c.review_row(uid, media_id)
@@ -55,9 +60,10 @@ async def supprimer_note(c: Base, uid: Auteur, media_id: int) -> None:
 
 @router.put("/moi/signets/{media_id}", status_code=204)
 async def signer(c: Base, uid: Auteur, media_id: int) -> None:
-    await oeuvre(c, media_id)
+    media = await oeuvre(c, media_id)
     if not await c.is_on_watchlist(uid, media_id):
         await c.add_watchlist(uid, media_id)
+        await avancer_quetes(c, uid, "bookmark", media)
 
 
 @router.delete("/moi/signets/{media_id}", status_code=204)
@@ -159,12 +165,15 @@ async def ajouter(c: Base, uid: Auteur, serveur: int, numero: int, media_id: int
     media = await oeuvre(c, media_id)
     if row["allowed_types"] and media["media_type"] not in row["allowed_types"].split(","):
         raise HTTPException(422, "Ce type d’œuvre est exclu de la liste.")
+    deja = await c.list_has_item(numero, media_id)
     await c.db.execute(
         """INSERT OR IGNORE INTO shared_list_items(list_id,media_id,added_by,added_at)
            SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM shared_list_items WHERE list_id=?) < ?""",
         numero, media_id, uid, int(time.time()), numero, MAX_LIST_ITEMS)
     if not await c.list_has_item(numero, media_id):
         raise HTTPException(409, "Liste complète.")
+    if not deja:
+        await avancer_quetes(c, uid, "list_add", media)
 
 
 @router.delete("/serveurs/{serveur}/listes/{numero}/oeuvres/{media_id}", status_code=204)

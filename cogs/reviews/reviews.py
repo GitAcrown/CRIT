@@ -13,6 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import Carnet, Database
+from core.acces import NOM_SITE, url_site
 from utils import pretty
 
 from .constants import NO_PINGS, TYPE_CHOICES, TYPE_META, logger
@@ -172,7 +173,8 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
     @tasks.loop(seconds=5)
     async def _announce_from_apps(self) -> None:
         """Notes écrites par une application (Iocast…) : l'XP d'une première note, comme sur Discord,
-        puis l'annonce sur chaque serveur du membre selon ses réglages. Ni quête ni succès."""
+        puis l'annonce sur chaque serveur du membre selon ses réglages. Ni quête ni succès :
+        les quêtes d'une note du site sont déjà comptées par l'API."""
         try:
             pending = await self.carnet.take_review_announces()
         except Exception:
@@ -215,6 +217,9 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
         if review is None or media is None:
             return
         hit = hit_from_row(media)
+        via = str(event["client"])
+        if via == NOM_SITE:
+            via = f"[{via}]({url_site()}/oeuvre/{media_id})"
         for guild_id in await self.carnet.guild_ids_of(user_id):
             guild = self.bot.get_guild(guild_id)
             member = guild.get_member(user_id) if guild is not None else None
@@ -225,7 +230,7 @@ class Reviews(StorageMixin, LiveMixin, ImportMixin, ExportMixin, commands.Cog):
                 updated=bool(event["updated"]),
                 experienced_at=str(review["experienced_at"] or ""),
                 spoiler=bool(review["spoiler"]),
-                via=str(event["client"]),
+                via=via,
             )
 
     @commands.Cog.listener()

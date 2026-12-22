@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from core import COMMENT_MAX
 from core.acces import LECTURE, Permission
@@ -93,10 +93,8 @@ class StyleProfil(BaseModel):
     bio: str = Field("", max_length=300)
     signature: str = Field("", max_length=80)
     couleur: str = Field("#f2efe6", pattern=r"^#[a-fA-F0-9]{6}$")
-    symbole: str = Field("", max_length=6)
+    symbole: Annotated[str, BeforeValidator(lambda v: v[:3] if isinstance(v, str) else v)] = ""
     banniere: int | None = Field(None, gt=0, le=2**53-1)
-    forme: Literal["cercle", "carre", "losange"] = "carre"
-    typo: Literal["pixel", "grotesque", "mono"] = "pixel"
     stats: bool = True
     favoris: bool = True
 

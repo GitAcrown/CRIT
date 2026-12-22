@@ -13,6 +13,7 @@ Le jeton n'existe en clair qu'à ce moment-là ; la base n'en garde que l'emprei
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 import time
 from dataclasses import dataclass
@@ -20,6 +21,14 @@ from typing import Any, Literal, get_args
 
 from .db import Database
 from .schema import DISCORD_MIN
+
+# Le site : le nom de ses jetons, repris par les annonces, et son adresse.
+NOM_SITE = "CRIT Web"
+
+
+def url_site() -> str:
+    return os.getenv("CRIT_URL", "https://crit.eigenwe.lt").rstrip("/")
+
 
 PREFIXE_JETON = "crit_"
 DUREE_DEMANDE = 600           # une demande d'accès vaut 10 minutes

@@ -22,7 +22,7 @@ entetes = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 def configuration(request: Request):
-    origine = os.getenv("CRIT_URL", "https://crit.eigenwe.lt").rstrip("/")
+    origine = acces.url_site()
     client = os.getenv("DISCORD_CLIENT_ID") or os.getenv("APP_ID", "")
     if not client or not re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?", origine):
         raise HTTPException(503, "Connexion Discord non configurée.")
@@ -97,7 +97,7 @@ async def fin(request: Request):
         raise HTTPException(400, "Connexion expirée. Recommence depuis CRIT.")
     db = request.app.state.db
     membre = await acces.compte_discord(db, retour[1])
-    _, jeton = await acces.creer_jeton(db, user_id=membre, label="CRIT Web",
+    _, jeton = await acces.creer_jeton(db, user_id=membre, label=acces.NOM_SITE,
                                       permissions=" ".join((*acces.LECTURE, "reviews:write", "session:web")))
     rep = JSONResponse({"jeton": jeton}, headers=entetes)
     rep.delete_cookie(RETOUR, secure=True, httponly=True)

@@ -202,6 +202,11 @@ def test_tout_sous_api(client):
         assert client.get("/v/x/../../README.md").status_code == 404
         page = client.get("/oeuvre/1").text
         assert "<title>Matrix (1999)</title>" in page and "Culte." in page and "vieilli" not in page
+        assert "★★★★☆  7,5/10, 2 notes\nFilm · Wachowski · Action, Science-Fiction" in page
+        # La couleur du type n'est que pour l'aperçu de Discord.
+        assert 'name="theme-color" content="#08090a"' in page
+        robot = client.get("/oeuvre/1", headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0)"}).text
+        assert 'name="theme-color" content="#88beff"' in robot
         assert client.get("/carnet/signets").status_code == 200 and client.get("/nulle-part").status_code == 404
     for libre in ("/v1/sante", "/docs", "/openapi.json"):
         assert client.get(libre).status_code == 404
@@ -379,3 +384,70 @@ def test_vie_du_carnet(client):
     suivie = next(s for s in client.get(v1 + "/moi/diffusions", headers=h["alice"]).json()["seances"] if s["id"] == a_bob)
     assert suivie["interesse"] and suivie["interesses"] == 1
     assert client.get(v1 + "/moi/wrapped?serveur=222", headers=h["alice"]).status_code in (200, 403)
+
+
+def test_quetes_depuis_le_site(client):
+    """Une note du site avance les quêtes comme sur Discord ; celle d'une application, non."""
+    from api.vie_web import Quetes
+    from core.acces import LECTURE, creer_jeton
+
+    async def preparer_base():
+        db = await Database.ouvrir(client.app.state.db.chemin)
+        try:
+            jeton = (await creer_jeton(db, user_id=BOB, label="CRIT Web",
+                                       permissions=" ".join((*LECTURE, "reviews:write", "session:web"))))[1]
+            ecrire = (await creer_jeton(db, user_id=BOB, label="Iocast",
+                                        permissions=" ".join((*LECTURE, "reviews:write"))))[1]
+            await Quetes(client.app.state.carnet).load_quests(BOB)
+            for place, quete in enumerate(("rate3", "from_bookmark", "bookmark2")):
+                await db.execute("UPDATE quest_slots SET quest_id=?, progress=0, done_week='' WHERE user_id=? AND slot=?",
+                                 quete, BOB, place)
+            return ({"Authorization": "Bearer " + j} for j in (jeton, ecrire))
+        finally:
+            await db.close()
+
+    bob, iocast = client.portal.call(preparer_base)
+    faits = lambda: [q["fait"] for q in client.get("/api/v1/moi/quetes", headers=bob).json()["quetes"]]
+    xp = lambda: client.get("/api/v1/moi/progression", headers=bob).json()["xp"]
+    noter = lambda qui, media, **plus: client.put(f"/api/v1/moi/notes/{media}", headers=qui, json={"note": 8, **plus})
+    assert noter(iocast, 2).status_code == 204
+    assert faits() == [0, 0, 0] and xp() == 0
+    assert noter(bob, 3, commentaire="Bien").status_code == 204  # était en signet
+    assert faits() == [1, 1, 0] and xp() >= 40
+    assert noter(bob, 3, commentaire="Mieux").status_code == 204  # une modification ne compte pas
+    assert faits() == [1, 1, 0]
+    assert client.put("/api/v1/moi/signets/2", headers=bob).status_code == 204
+    assert client.put("/api/v1/moi/signets/2", headers=bob).status_code == 204  # déjà en signet
+    assert faits() == [1, 1, 1]
+
+
+def test_symbole_de_profil(client):
+    """Trois signes ; un ancien profil plus long, ou avec une forme et une police, se lit encore."""
+    from api.modeles import StyleProfil
+
+    ancien = StyleProfil.model_validate_json('{"symbole":"ABCDEF","forme":"cercle","typo":"mono"}')
+    assert ancien.symbole == "ABC"
+    assert not {"forme", "typo"} & set(ancien.model_dump())
+
+
+def test_notes_d_un_jour(client):
+    """Le calendrier du site : les notes du jour, à l'heure de Paris, de tous ou d'un membre."""
+    from datetime import datetime
+    from api.modeles import cle_profil
+    from cogs.reviews.constants import PARIS_TZ
+
+    async def dater():
+        for uid, heure in ((ALICE, (3, 0, 5)), (BOB, (3, 23, 55)), (CAROL, (4, 0, 5))):
+            quand = int(datetime(2026, 11, *heure, tzinfo=PARIS_TZ).timestamp())
+            await client.app.state.db.execute("UPDATE reviews SET created_at=? WHERE user_id=? AND media_id IN (1, 3)", quand, uid)
+
+    client.portal.call(dater)
+    url = "/api/v1/public/jour/"
+    jour = client.get(url + "2026-11-03").json()
+    assert [(n["pseudo"], n["oeuvre"]["titre"]) for n in jour] == [("Bob", "Matrix"), ("Alice", "Matrix")]
+    seul = client.get(url + "2026-11-03", params={"profil": cle_profil(ALICE)}).json()
+    assert [n["pseudo"] for n in seul] == ["Alice"]
+    assert len(client.get(url + "2026-11-04").json()) == 1
+    assert client.get(url + "2026-11-05").json() == []
+    assert client.get(url + "2026-11-03", params={"profil": "inconnu"}).status_code == 404
+    assert client.get(url + "hier").status_code == 422
