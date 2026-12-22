@@ -7,6 +7,7 @@ interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from contextlib import asynccontextmanager
@@ -692,6 +693,12 @@ app.include_router(discord_web.router)
 WEB = Path(os.getenv("CRIT_WEB") or Path(__file__).resolve().parents[2] / "CRIT-WEB" / "site")
 
 
+def _version() -> str:
+    """Change dès qu'un fichier du site change, sans redémarrage."""
+    etat = [(f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in sorted([WEB / "crit.css", *(WEB / "js").rglob("*.js")])]
+    return hashlib.sha256(repr(etat).encode()).hexdigest()[:10]
+
+
 def _page(titre: str = "CRIT", description: str = "Le carnet de critiques de la communauté.",
           image: str | None = None) -> HTMLResponse:
     """La page unique du site, avec de quoi afficher un bel aperçu quand on colle son lien sur Discord."""
@@ -700,6 +707,10 @@ def _page(titre: str = "CRIT", description: str = "Le carnet de critiques de la 
         metas += [("og:image", image)]
     html = "".join(f'<meta property="{cle}" content="{escape(valeur)}">' for cle, valeur in metas)
     page = (WEB / "index.html").read_text(encoding="utf-8")
+    # Cloudflare fait garder le code plusieurs heures aux navigateurs : son adresse change avec lui.
+    version = _version()
+    for fichier in ("/crit.css", "/js/app.js"):
+        page = page.replace(f'"{fichier}"', f'"/v/{version}{fichier}"')
     return HTMLResponse(
         page.replace("<!--partage-->", html + f'<meta name="description" content="{escape(description)}">')
             .replace("<title>CRIT</title>", f"<title>{escape(titre)}</title>"),
@@ -742,12 +753,20 @@ async def page_membre(c: LeCarnet, cle: str) -> HTMLResponse:
 
 
 class FichiersSite(StaticFiles):
-    """Le code est revérifié à chaque visite (ETag), les médias sont gardés un mois."""
+    """Le code est servi sous /v/<version>/ et gardé un an ; les médias, un mois."""
 
-    def file_response(self, full_path, *args, **kwargs):
-        rep = super().file_response(full_path, *args, **kwargs)
-        medias = "medias" in Path(full_path).parts
-        rep.headers["Cache-Control"] = "public, max-age=2592000" if medias else "no-cache"
+    def get_path(self, scope) -> str:
+        morceaux = Path(super().get_path(scope)).parts
+        return str(Path(*morceaux[2:])) if morceaux[:1] == ("v",) and len(morceaux) > 2 else str(Path(*morceaux))
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        rep = super().file_response(full_path, stat_result, scope, status_code)
+        cache = "no-cache"
+        if "medias" in Path(full_path).parts:
+            cache = "public, max-age=2592000"
+        elif scope["path"].startswith(f"/v/{_version()}/"):
+            cache = "public, max-age=31536000, immutable"
+        rep.headers["Cache-Control"] = cache
         return rep
 
 

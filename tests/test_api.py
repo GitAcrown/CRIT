@@ -194,6 +194,12 @@ def test_tout_sous_api(client):
     from api.app import WEB
     if (WEB / "index.html").is_file():  # le site est un dépôt à part
         assert "text/html" in client.get("/").headers["content-type"]
+        import re
+        script = re.search(r'src="(/v/\w+/js/app\.js)"', client.get("/").text).group(1)
+        assert "immutable" in client.get(script).headers["cache-control"]
+        assert client.get("/js/app.js").headers["cache-control"] == "no-cache"
+        assert client.get("/v/ancienne/crit.css").headers["cache-control"] == "no-cache"
+        assert client.get("/v/x/../../README.md").status_code == 404
         page = client.get("/oeuvre/1").text
         assert "<title>Matrix (1999)</title>" in page and "Culte." in page and "vieilli" not in page
         assert client.get("/carnet/signets").status_code == 200 and client.get("/nulle-part").status_code == 404
