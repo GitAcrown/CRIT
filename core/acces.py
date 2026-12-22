@@ -47,7 +47,7 @@ LECTURE = tuple(p for p in get_args(Permission) if p != "reviews:write")
 
 
 def permissions_effectives(valeur: str | None) -> list[Permission]:
-    return list(LECTURE) if valeur is None else valeur.split()
+    return list(LECTURE) if valeur is None else [p for p in valeur.split() if p != "session:web"]
 
 
 def empreinte(secret: str) -> str:

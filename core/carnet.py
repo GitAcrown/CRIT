@@ -661,7 +661,7 @@ class Carnet:
         self, peer_ids: list[int], user_id: int, *, like_rating: int, minimum: int, limit: int, media_type: str
     ) -> list[Any]:
         """Œuvres aimées par ces membres et pas encore notées par user_id."""
-        sql = f"""SELECT {MEDIA_COLUMNS},
+        sql = f"""SELECT m.id AS media_id, {MEDIA_COLUMNS},
                          AVG(r.rating) AS avg_rating, COUNT(DISTINCT r.user_id) AS people
                   FROM reviews r JOIN media m ON m.id = r.media_id
                   WHERE r.rating>=? AND r.user_id IN ({_marks(peer_ids)})

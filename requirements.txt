@@ -8,3 +8,4 @@ opencv-python-headless
 colorgram.py
 fastapi
 uvicorn
+tzdata; sys_platform == "win32"

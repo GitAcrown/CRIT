@@ -38,7 +38,13 @@ class Oeuvre(BaseModel):
     details: dict[str, Any] = Field(description="Données propres au catalogue (durée, distribution, saisons…)")
 
 
+def cle_profil(uid: int) -> str:
+    import hashlib
+    return hashlib.sha256(f"crit-profile:{uid}".encode()).hexdigest()[:20]
+
+
 class Membre(BaseModel):
+    profil: str = ""
     id: str
     nom: str | None = Field(description="Nom Discord, s'il est connu")
     avatar: str | None
@@ -52,6 +58,17 @@ class Note(BaseModel):
     vu_le: str | None = Field(description="AAAA-MM-JJ ; absent si non précisé ou en cours")
     en_cours: bool
     creee_le: int
+    modifiee_le: int
+
+
+class AvisPublic(BaseModel):
+    motif: str = 'classique'
+    couleur: str = Field(description="Couleur du membre : choisie dans son profil, sinon attribuée")
+    profil: str
+    pseudo: str | None
+    note: int
+    commentaire: str
+    spoiler: bool
     modifiee_le: int
 
 
@@ -70,7 +87,22 @@ class Signet(BaseModel):
     ajoute_le: int
 
 
+class StyleProfil(BaseModel):
+    listes: list[int] = Field(default_factory=list, max_length=24)
+    alias: str = Field("", max_length=32)
+    bio: str = Field("", max_length=300)
+    signature: str = Field("", max_length=80)
+    couleur: str = Field("#f2efe6", pattern=r"^#[a-fA-F0-9]{6}$")
+    symbole: str = Field("", max_length=6)
+    banniere: int | None = Field(None, gt=0, le=2**53-1)
+    forme: Literal["cercle", "carre", "losange"] = "carre"
+    typo: Literal["pixel", "grotesque", "mono"] = "pixel"
+    stats: bool = True
+    favoris: bool = True
+
+
 class Profil(BaseModel):
+    style: StyleProfil = Field(default_factory=StyleProfil)
     membre: Membre
     xp: int
     niveau: int
@@ -113,6 +145,7 @@ class ElementListe(BaseModel):
 
 
 class Liste(ListeResume):
+    editeurs: list[str] = Field(default_factory=list)
     oeuvres: list[ElementListe]
 
 
@@ -177,7 +210,7 @@ class SaisieNote(BaseModel):
     @field_validator("vu_le")
     @classmethod
     def _date(cls, valeur: str | None) -> str | None:
-        if valeur is None or valeur == "en_cours":
+        if valeur in (None, "", "en_cours"):
             return valeur
         try:
             jour = date.fromisoformat(valeur)
@@ -262,7 +295,7 @@ def oeuvre(row: Any, media_id: int | None = None) -> Oeuvre:
 
 def membre(user_id: int, users: dict[int, Any]) -> Membre:
     row = users.get(int(user_id))
-    return Membre(id=str(user_id), nom=row["name"] if row else None, avatar=row["avatar_url"] if row else None)
+    return Membre(profil=cle_profil(user_id), id=str(user_id), nom=row["name"] if row else None, avatar=row["avatar_url"] if row else None)
 
 
 def _vu(row: Any) -> tuple[str | None, bool]:

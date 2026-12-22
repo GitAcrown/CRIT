@@ -100,6 +100,7 @@ def test_moi(client):
         "permissions": ["profile:read", "catalogue:read", "reviews:read", "signets:read", "servers:read", "lists:read"],
     }
     moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
+    assert moi["membre"].pop("profil")
     assert moi["membre"] == {"id": str(ALICE), "nom": "Alice", "avatar": "https://cdn/a.png"}
     assert moi["serveurs"] == [str(G1)]
 
@@ -190,7 +191,13 @@ def test_listes(client):
 def test_tout_sous_api(client):
     assert client.get("/api/docs").status_code == 200
     assert client.get("/api/openapi.json").json()["info"]["title"] == "CRIT"
-    for libre in ("/v1/sante", "/docs", "/openapi.json", "/"):  # gardés pour le site
+    from api.app import WEB
+    if (WEB / "index.html").is_file():  # le site est un dépôt à part
+        assert "text/html" in client.get("/").headers["content-type"]
+        page = client.get("/oeuvre/1").text
+        assert "<title>Matrix (1999)</title>" in page and "Culte." in page and "vieilli" not in page
+        assert client.get("/carnet/signets").status_code == 200 and client.get("/nulle-part").status_code == 404
+    for libre in ("/v1/sante", "/docs", "/openapi.json"):
         assert client.get(libre).status_code == 404
 
 
@@ -211,3 +218,158 @@ def test_moi_noms_des_serveurs_autorises(client):
     moi = client.get("/api/v1/moi", headers=_h(client, "alice")).json()
     assert moi["serveurs"] == [str(G1)]
     assert moi["noms_serveurs"] == {str(G1): "Ciné entre amis"}
+
+
+def test_connexion_web_discord(client, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from api import discord_web
+
+    async def identite(client_id, rappel, code, verif):
+        assert code == "essai" and len(verif) >= 43
+        return 123456789012345678
+
+    monkeypatch.setattr(discord_web, "identite", identite)
+    monkeypatch.setenv("DISCORD_CLIENT_ID", "123")
+    origine = "https://crit.test"
+    monkeypatch.setenv("CRIT_URL", origine)
+    url = origine + "/auth/discord/"
+    headers = {"origin": origine}
+    assert client.post(url + "debut").status_code == 403
+    debut = client.post(url + "debut", headers=headers)
+    params = parse_qs(urlsplit(debut.json()["url"]).query)
+    assert params["scope"] == ["identify"]
+    assert params["code_challenge_method"] == ["S256"]
+    assert params["redirect_uri"] == [url + "callback"]
+    retour = url + "callback?code=essai&state="
+    assert client.get(retour + "faux", follow_redirects=False).headers["location"] == "/?discord=annule"
+    assert client.get(retour + params["state"][0], follow_redirects=False).headers["location"] == "/?discord=ok"
+    jeton = client.post(url + "fin", headers=headers).json()["jeton"]
+    assert client.post(url + "fin", headers=headers).status_code == 400
+    moi = client.get("/api/v1/moi", headers={"Authorization": "Bearer " + jeton}).json()
+    assert moi["membre"]["id"] == "123456789012345678"
+    assert "reviews:write" in moi["permissions"]
+
+
+def test_catalogue_public(client):
+    url = "/api/v1/catalogue"
+    page = client.get(url).json()
+    assert page["total"] == 3
+    assert client.get(url + "?q=Matrix").json()["total"] == 1
+    assert client.get(url + "?type=game").json()["elements"][0]["moyenne"] == 10
+    avis = client.get(url + "/1").json()
+    assert len(avis) == 2 and avis[0]["spoiler"]
+    assert set(avis[0]) == {"motif", "couleur", "profil", "pseudo", "note", "commentaire", "spoiler", "modifiee_le"}
+    assert client.get("/api/v1/profils/" + avis[0]["profil"]).json()["avis"]
+    assert client.get(url + "/3").json()[0]["note"] == 10
+    assert client.get("/api/v1/moi/listes").status_code == 401
+    assert client.get("/api/v1/moi/listes", headers=_h(client, "alice")).json()[0]["serveur"] == str(G1)
+
+
+def test_actions_carnet_web(client):
+    from core.acces import LECTURE, creer_jeton
+
+    async def session(uid):
+        db = await Database.ouvrir(client.app.state.db.chemin)
+        try:
+            _, secret = await creer_jeton(db, user_id=uid, label="CRIT Web",
+                                          permissions=" ".join((*LECTURE, "reviews:write", "session:web")))
+            return {"Authorization": "Bearer " + secret}
+        finally:
+            await db.close()
+
+    alice = asyncio.run(session(ALICE))
+    bob = asyncio.run(session(BOB))
+    moi = "/api/v1/moi"
+    base = "/api/v1/serveurs/111/listes"
+    for role in ("alice", "service"):
+        assert client.put(moi + "/favoris/2", headers=_h(client, role)).status_code == 403
+        assert client.delete(moi + "/notes/1", headers=_h(client, role)).status_code == 403
+    assert client.get(moi + "/progression", headers=alice).json()["motifs"]
+    assert client.put(moi + "/motif/inconnu", headers=alice).status_code == 403
+    assert client.put(moi + "/motif/classique", headers=alice).status_code == 200
+    assert client.put(moi + "/profil", headers=_h(client, "alice"), json={}).status_code == 403
+    assert client.put(moi + "/profil", headers=alice, json={"couleur": "red"}).status_code == 422
+    assert client.put(moi + "/profil", headers=alice, json={"alias": "Iris", "banniere": 1}).status_code == 200
+    assert client.get(f"/api/v1/membres/{ALICE}", headers=alice).json()["style"]["alias"] == "Iris"
+    assert client.get(f"/api/v1/membres/{BOB}", headers=bob).json()["style"]["alias"] == ""
+    assert client.put(moi + "/signets/3", headers=alice).status_code == 204
+    assert client.put(moi + "/favoris/3", headers=alice).status_code == 204
+    cle = client.get(moi, headers=alice).json()["membre"]["profil"]
+    public = "/api/v1/profils/" + cle
+    assert client.get(public).json()["listes"] == []
+    assert client.put(moi + "/profil", headers=bob, json={"listes":[1]}).status_code == 403
+    assert client.put(moi + "/profil", headers=alice, json={"listes":[1]}).status_code == 200
+    assert client.get(public).json()["listes"]
+    assert client.get(public).json()["favoris"]
+    assert client.get(moi + "/carnet/3", headers=alice).json() == {"favori": True, "signet": True, "note": None}
+    assert client.put(moi + "/notes/3", headers=alice, json={"note": 0, "vu_le": "en_cours"}).status_code == 204
+    assert client.get(moi + "/carnet/3", headers=alice).json() == {"favori": True, "signet": False, "note": 0}
+    assert client.delete(moi + "/notes/3", headers=alice).status_code == 204
+    assert client.delete(moi + "/favoris/3", headers=alice).status_code == 204
+    assert client.get(moi + "/carnet/3", headers=alice).json()["favori"] is False
+    data = {"titre": "Projections", "types": ["movie"]}
+    identifiant = client.post(base, headers=alice, json=data).json()["id"]
+    url = f"{base}/{identifiant}"
+    assert client.put(url + "/oeuvres/1", headers=bob).status_code == 403
+    assert client.delete(url, headers=bob).status_code == 403
+    data.update(edition="members", editeurs=[str(BOB)])
+    assert client.put(url, headers=alice, json=data).status_code == 200
+    assert client.put(url + "/oeuvres/2", headers=bob).status_code == 422
+    assert client.put(url + "/oeuvres/1", headers=bob).status_code == 204
+    assert client.get(url, headers=alice).json()["nombre"] == 1
+    assert client.delete(url + "/oeuvres/1", headers=bob).status_code == 204
+    assert client.delete(url, headers=alice).status_code == 204
+
+
+def test_vie_du_carnet(client):
+    from core.acces import LECTURE, creer_jeton
+
+    async def preparer_base():
+        db = await Database.ouvrir(client.app.state.db.chemin)
+        try:
+            for note, media in ((8, 2), (8, 3)):
+                await db.execute("INSERT INTO reviews(user_id,media_id,rating,created_at,updated_at) VALUES (?,?,?,60,60)",
+                                 BOB, media, note)
+            await db.execute("INSERT INTO reviews(user_id,media_id,rating,created_at,updated_at) VALUES (?,3,2,60,60)", ALICE)
+            hit = '{"source":"tmdb","source_id":"603","media_type":"movie","title":"Matrix","year":1999}'
+            await db.execute("INSERT INTO stream_links(guild_id,user_id,channel_id,hit_json,source,created_at) VALUES (?,?,1,?,'go',CAST(strftime('%s','now') AS INTEGER))", G1, BOB, hit)
+            for uid in (ALICE, BOB):
+                await db.execute("INSERT INTO stream_plans(guild_id,user_id,hit_json,starts_at,created_at) VALUES (?,?,?,CAST(strftime('%s','now') AS INTEGER)+999,0)", G1, uid, hit)
+            return {qui: {"Authorization": "Bearer " + (await creer_jeton(
+                db, user_id=uid, label="CRIT Web", permissions=" ".join((*LECTURE, "reviews:write", "session:web"))))[1]}
+                for qui, uid in (("alice", ALICE), ("carol", CAROL))}
+        finally:
+            await db.close()
+
+    h = asyncio.run(preparer_base())
+    v1 = "/api/v1"
+    for prive in ("quetes", "membres", "suggestions", "diffusions", "wrapped"):
+        assert client.get(f"{v1}/moi/{prive}").status_code == 401
+        assert client.get(f"{v1}/moi/{prive}", headers=_h(client, "alice")).status_code == 403
+        assert client.get(f"{v1}/moi/{prive}", headers=h["alice"]).status_code == 200
+    bilan = client.get(v1 + "/public/bilan").json()
+    assert (bilan["oeuvres"], bilan["notes"], bilan["critiques"], bilan["membres"]) == (3, 7, 2, 3)
+    assert sum(bilan["repartition"]) == 7
+
+    quetes = client.get(v1 + "/moi/quetes", headers=h["alice"]).json()
+    assert len(quetes["quetes"]) == 3 and quetes["relance"]
+    assert client.post(v1 + "/moi/quetes/0/relance", headers=h["alice"]).json()["relance"] is False
+    assert client.post(v1 + "/moi/quetes/1/relance", headers=h["alice"]).status_code == 409
+    assert client.put(v1 + "/moi/titre?id=plume", headers=h["alice"]).status_code == 403
+
+    membres = client.get(v1 + "/moi/membres", headers=h["alice"]).json()
+    assert {m["membre"]["nom"] for m in membres} == {"Alice", "Bob"}  # Carol est sur un autre serveur
+    bob = next(m for m in membres if not m["moi"])
+    assert bob["affinite"]["communs"] == 3 and bob["affinite"]["desaccords"][0]["titre"] == "Portal 2"
+
+    vues = client.get(v1 + "/moi/diffusions", headers=h["alice"]).json()
+    assert vues["directs"][0]["oeuvre"] == 1 and len(vues["seances"]) == 2
+    assert client.get(v1 + "/moi/diffusions", headers=h["carol"]).json() == {"directs": [], "seances": []}
+    a_bob = next(s["id"] for s in vues["seances"] if not s["moi"])
+    a_moi = next(s["id"] for s in vues["seances"] if s["moi"])
+    assert client.put(f"{v1}/moi/seances/{a_bob}", headers=h["carol"]).status_code == 404
+    assert client.put(f"{v1}/moi/seances/{a_moi}", headers=h["alice"]).status_code == 409
+    assert client.put(f"{v1}/moi/seances/{a_bob}", headers=h["alice"]).status_code == 204
+    suivie = next(s for s in client.get(v1 + "/moi/diffusions", headers=h["alice"]).json()["seances"] if s["id"] == a_bob)
+    assert suivie["interesse"] and suivie["interesses"] == 1
+    assert client.get(v1 + "/moi/wrapped?serveur=222", headers=h["alice"]).status_code in (200, 403)

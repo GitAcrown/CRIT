@@ -1,8 +1,8 @@
 """API web de CRIT (FastAPI). Les écritures de notes sont réservées à leur auteur.
 
-Tout vit sous /api (le reste de crit.eigenwe.lt est gardé pour le site). Documentation
+Le site sert le catalogue et les critiques publics. Documentation
 interactive : /api/docs. Toutes les routes /api/v1 demandent un jeton
-(`Authorization: Bearer crit_…`), sauf /api/v1/sante et l'appairage (qui sert à en obtenir un).
+(`Authorization: Bearer crit_…`), sauf le catalogue public, /api/v1/sante et l'appairage (qui sert à en obtenir un).
 """
 
 from __future__ import annotations
@@ -10,17 +10,22 @@ from __future__ import annotations
 import os
 import time
 from contextlib import asynccontextmanager
+from html import escape
+from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Literal
 
 import aiohttp
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
-from cogs.reviews.providers import TMDBClient
+from cogs.reviews.providers import MediaCatalog, TMDBClient
 from core import Carnet, Database
 from core import acces as acces_
 from utils import fuzzy
 
 from . import modeles as m
+from . import carnet_web, discord_web, vie_web
 from .auth import Acces, acces
 
 TYPES = ("movie", "tv", "game", "album", "track", "book")
@@ -33,7 +38,12 @@ async def _vie(app: FastAPI) -> AsyncIterator[None]:
     app.state.carnet = Carnet(db)
     # TMDB : pour ajouter au carnet une œuvre que personne n'a encore notée (Iocast).
     http = aiohttp.ClientSession(headers={"User-Agent": "CRIT-API/1.0"})
-    app.state.tmdb = TMDBClient(http, os.environ.get("TMDB_API_KEY", "").strip())
+    app.state.catalog = MediaCatalog(
+        http, tmdb_key=os.getenv("TMDB_API_KEY", ""), spotify_id=os.getenv("SPOTIFY_CLIENT_ID", ""),
+        spotify_secret=os.getenv("SPOTIFY_CLIENT_SECRET", ""), google_books_key=os.getenv("GOOGLE_BOOKS_API_KEY", ""),
+    )
+    app.state.tmdb = app.state.catalog.tmdb
+    app.state.resultats = {}
     try:
         yield
     finally:
@@ -129,14 +139,14 @@ async def mes_jetons(porteur: Porteur, c: LeCarnet) -> list[m.Jeton]:
             actuel=int(r["id"]) == porteur.jeton_id,
         )
         for r in await acces_.jetons_de(c.db, porteur.user_id)  # type: ignore[arg-type]
-        if porteur.permissions is None or int(r["id"]) == porteur.jeton_id
+        if porteur.web or porteur.permissions is None or int(r["id"]) == porteur.jeton_id
     ]
 
 
 @v1.delete("/moi/jetons/{jeton_id}", tags=["compte"], status_code=204)
 async def revoquer_mon_jeton(porteur: Porteur, c: LeCarnet, jeton_id: int) -> None:
     """Coupe l'accès d'une application (le jeton courant compris : c'est une déconnexion)."""
-    if porteur.permissions is not None and jeton_id != porteur.jeton_id:
+    if not porteur.web and porteur.permissions is not None and jeton_id != porteur.jeton_id:
         raise HTTPException(404, "Aucun jeton accessible avec ce numéro.")
     if porteur.service or not await acces_.revoquer_jeton(c.db, jeton_id, user_id=porteur.user_id):
         raise HTTPException(404, "Aucun jeton actif de ce compte avec ce numéro.")
@@ -374,7 +384,9 @@ async def profil(porteur: Porteur, c: LeCarnet, user_id: int) -> m.Profil:
         row = await c.media_row(media_id)
         if row is not None:
             favoris.append(m.oeuvre(row))
-    return m.profil(user_id, await c.users([user_id]), await c.xp(user_id), await c.review_counts(user_id), favoris)
+    result = m.profil(user_id, await c.users([user_id]), await c.xp(user_id), await c.review_counts(user_id), favoris)
+    result.style = await carnet_web.style_profil(c, user_id)
+    return result
 
 
 @v1.get("/membres/{user_id}/notes", tags=["membres"])
@@ -444,17 +456,137 @@ async def catalogue(
     porteur.exiger("servers:read")
     await _serveur_visible(porteur, c, guild_id)
     rows = await c.catalog_rows(guild_id, member_id=membre, media_type=_type(type))
+    return _page_catalogue(rows, q, tri, limite, decalage)
+
+
+async def _fiches_publiques(c: LeCarnet, ids: list[int]):
+    params = ",".join("?" for _ in ids)
+    fiches = await c.db.fetchall(
+        f"""SELECT id,source,source_id,media_type,title,subtitle,year,poster_url,url,
+                   overview,genres,json_object('backdrop_url',json_extract(extra_json,'$.backdrop_url'),
+                       'album',json_extract(extra_json,'$.album'),
+                       'duration',json_extract(extra_json,'$.duration'),
+                       'publisher',json_extract(extra_json,'$.publisher'),
+                       'pages',json_extract(extra_json,'$.pages'),
+                       'total_tracks',json_extract(extra_json,'$.total_tracks'),
+                       'seasons',json_extract(extra_json,'$.seasons'),
+                       'runtime',json_extract(extra_json,'$.runtime'),
+                       'cast',json_extract(extra_json,'$.cast'),'trailer',json_extract(extra_json,'$.trailer'),
+                       'seasons_count',json_extract(extra_json,'$.seasons_count')) AS extra_json FROM media WHERE id IN ({params})""", *ids,
+    )
+    return {row["id"]: row for row in fiches}
+
+
+@v1.get("/public/oeuvres/{media_id}", tags=["public"])
+async def fiche_publique(c: LeCarnet, media_id: int) -> m.Oeuvre:
+    if not await c.db.fetchall("SELECT 1 FROM reviews WHERE media_id=? LIMIT 1", media_id):
+        raise HTTPException(404, "Œuvre inconnue.")
+    return m.oeuvre((await _fiches_publiques(c, [media_id]))[media_id], media_id)
+
+
+class Publication(m.AvisPublic):
+    oeuvre: m.Oeuvre
+
+
+@v1.get("/profils/{cle}", tags=["public"])
+async def page_auteur(c: LeCarnet, cle: str, decalage: Decalage = 0):
+    users = await c.db.fetchall("SELECT user_id,name FROM users")
+    user = next((u for u in users if m.cle_profil(u["user_id"]) == cle), None)
+    if not user:
+        raise HTTPException(404, "Profil introuvable.")
+    uid = user["user_id"]
+    style = await carnet_web.style_profil(c, uid)
+    notes = await c.db.fetchall(
+        """SELECT media_id,rating,comment,spoiler,updated_at FROM reviews
+           WHERE user_id=? ORDER BY updated_at DESC,id DESC LIMIT 25 OFFSET ?""", uid, decalage)
+    fav = await c.db.fetchall("SELECT media_id FROM favorites WHERE user_id=? ORDER BY slot", uid) if style.favoris else []
+    lists = []
+    ids = {r["media_id"] for r in [*notes, *fav]}
+    for lid in dict.fromkeys(style.listes):
+        row = await c.db.fetchone("SELECT title,description FROM shared_lists WHERE id=? AND owner_id=?", lid, uid)
+        if row:
+            entries = await c.db.fetchall("SELECT media_id FROM shared_list_items WHERE list_id=? ORDER BY added_at", lid)
+            keys = [r["media_id"] for r in entries]
+            ids.update(keys)
+            lists.append(dict(titre=row["title"], description=row["description"], oeuvres=keys))
+    works = await _fiches_publiques(c, list(ids)) if ids else {}
+    def cards(keys):
+        return [m.oeuvre(works[k], k) for k in keys if k in works]
+    for item in lists:
+        item["oeuvres"] = cards(item["oeuvres"])
+    progress = await carnet_web.progression(c, uid)
+    progress.pop("motifs")
+    progress["titre_special"] = await vie_web.titre_special(c, uid)
+    return dict(nom=user["name"], progression=progress if style.stats else None, style=style.model_dump(exclude={"listes"}),
+                favoris=cards(r["media_id"] for r in fav), listes=lists, suite=len(notes)>24,
+                bilan=await vie_web.bilan_membre(c, uid) if style.stats and not decalage else None,
+                avis=[Publication(profil=cle, motif=progress["motif"], couleur=style.couleur, pseudo=user["name"], note=r["rating"], commentaire=r["comment"],
+                                  spoiler=bool(r["spoiler"]), modifiee_le=r["updated_at"],
+                                  oeuvre=m.oeuvre(works[r["media_id"]], r["media_id"]))
+                      for r in notes[:24] if r["media_id"] in works])
+
+
+@v1.get("/fil", tags=["public"])
+async def fil(c: LeCarnet, limite: Limite = 12, decalage: Decalage = 0) -> list[Publication]:
+    rows = await c.db.fetchall(
+        """SELECT r.user_id, r.media_id, u.name, p.star_skin, r.rating, r.comment, r.spoiler, r.updated_at
+           FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id LEFT JOIN preferences p ON p.user_id=r.user_id
+           WHERE trim(r.comment) <> ''
+           ORDER BY r.updated_at DESC, r.id DESC LIMIT ? OFFSET ?""", limite, decalage,
+    )
+    if not rows:
+        return []
+    works = await _fiches_publiques(c, list({r["media_id"] for r in rows}))
+    styles = await carnet_web.styles_profils(c, (r["user_id"] for r in rows))
+    return [Publication(oeuvre=m.oeuvre(works[r["media_id"]], r["media_id"]),
+                        profil=m.cle_profil(r["user_id"]), motif=r["star_skin"] or "classique", pseudo=r["name"], note=r["rating"], commentaire=r["comment"],
+                        couleur=styles[r["user_id"]].couleur,
+                        spoiler=bool(r["spoiler"]), modifiee_le=r["updated_at"])
+            for r in rows if r["media_id"] in works]
+
+
+@v1.get("/catalogue", tags=["public"])
+async def catalogue_public(
+    c: LeCarnet, type: str | None = None,
+    q: str | None = Query(None, min_length=1, max_length=100),
+    tri: Literal["recent", "moyenne", "nombre"] = "recent",
+    limite: Limite = 50, decalage: Decalage = 0,
+) -> m.Page[m.EntreeCatalogue]:
+    genre = _type(type)
+    rows = await c.db.fetchall(
+        """SELECT m.id, m.title, m.subtitle, m.year, AVG(r.rating) AS avg_rating,
+                  COUNT(*) AS n, MAX(r.updated_at) AS latest
+           FROM reviews r JOIN media m ON m.id=r.media_id
+           WHERE (?='all' OR m.media_type=?) GROUP BY m.id""", genre, genre,
+    )
+    page, total = _selection(rows, q, tri, limite, decalage)
+    ids = [row["id"] for row in page]
+    oeuvres = {}
+    if ids:
+        oeuvres = await _fiches_publiques(c, ids)
+    return _resultats([{**oeuvres[r["id"]], **r} for r in page if r["id"] in oeuvres], total)
+
+
+def _page_catalogue(rows: list[Any], q: str | None, tri: str, limite: int, decalage: int) -> m.Page[m.EntreeCatalogue]:
+    page, total = _selection(rows, q, tri, limite, decalage)
+    return _resultats(page, total)
+
+
+def _selection(rows, q, tri, limite, decalage):
     if q:
         rows = fuzzy.finder(q, rows, key=lambda r: f"{r['title']} {r['subtitle']} {r['year'] or ''}")
-    elif tri == "moyenne":
+    if tri == "moyenne":
         rows = sorted(rows, key=lambda r: (-float(r["avg_rating"]), -int(r["n"])))
     elif tri == "nombre":
         rows = sorted(rows, key=lambda r: (-int(r["n"]), -float(r["avg_rating"])))
-    else:
+    elif not q:
         rows = sorted(rows, key=lambda r: -int(r["latest"] or 0))
-    page = rows[decalage : decalage + limite]
+    return rows[decalage : decalage + limite], len(rows)
+
+
+def _resultats(page, total):
     return m.Page[m.EntreeCatalogue](
-        total=len(rows),
+        total=total,
         elements=[
             m.EntreeCatalogue(
                 oeuvre=m.oeuvre(r, media_id=int(r["id"])),
@@ -465,6 +597,35 @@ async def catalogue(
             for r in page
         ],
     )
+
+
+@v1.get("/catalogue/{media_id}", tags=["public"])
+async def critiques_publiques(c: LeCarnet, media_id: int) -> list[m.AvisPublic]:
+    rows = await c.db.fetchall(
+        """SELECT r.user_id, u.name, p.star_skin, r.rating, r.comment, r.spoiler, r.updated_at
+           FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id LEFT JOIN preferences p ON p.user_id=r.user_id
+           WHERE r.media_id=? ORDER BY r.updated_at DESC, r.id DESC""", media_id,
+    )
+    styles = await carnet_web.styles_profils(c, (r["user_id"] for r in rows))
+    return [m.AvisPublic(couleur=styles[r["user_id"]].couleur, profil=m.cle_profil(r["user_id"]), motif=r["star_skin"] or "classique", pseudo=r["name"], note=r["rating"], commentaire=r["comment"],
+                         spoiler=bool(r["spoiler"]), modifiee_le=r["updated_at"]) for r in rows]
+
+
+class ListeVisible(m.ListeResume):
+    serveur: str
+
+
+@v1.get("/moi/listes", tags=["compte"])
+async def listes_visibles(porteur: Porteur, c: LeCarnet) -> list[ListeVisible]:
+    porteur.exiger("lists:read")
+    rows = await c.db.fetchall(
+        """SELECT l.*, COUNT(i.media_id) AS item_count FROM shared_lists l
+           LEFT JOIN shared_list_items i ON i.list_id=l.id
+           WHERE l.guild_id IN (SELECT guild_id FROM members WHERE user_id=?)
+           GROUP BY l.id ORDER BY l.created_at DESC""", _membre(porteur),
+    )
+    users = await c.users(int(r["owner_id"]) for r in rows)
+    return [ListeVisible(**m.liste_resume(r, users).model_dump(), serveur=str(r["guild_id"])) for r in rows]
 
 
 @v1.get("/serveurs/{guild_id}/oeuvres/{media_id}", tags=["serveurs"])
@@ -507,6 +668,7 @@ async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m
     resume = m.liste_resume(row, users)
     return m.Liste(
         **resume.model_dump(),
+        editeurs=[str(i) for i in await c.list_editor_ids(list_id)] if porteur.web else [],
         oeuvres=[
             m.ElementListe(
                 oeuvre=m.oeuvre(i),
@@ -518,4 +680,81 @@ async def liste(porteur: Porteur, c: LeCarnet, guild_id: int, list_id: int) -> m
     )
 
 
+v1.include_router(carnet_web.router)
+v1.include_router(vie_web.router)
 app.include_router(v1)
+app.include_router(discord_web.router)
+
+# ---------------------------------------------------------------------------------------
+# Site : son propre dépôt, CRIT-WEB, à côté de celui-ci. Sans lui, l'API tourne seule.
+# ---------------------------------------------------------------------------------------
+
+WEB = Path(os.getenv("CRIT_WEB") or Path(__file__).resolve().parents[2] / "CRIT-WEB" / "site")
+
+
+def _page(titre: str = "CRIT", description: str = "Le carnet de critiques de la communauté.",
+          image: str | None = None) -> HTMLResponse:
+    """La page unique du site, avec de quoi afficher un bel aperçu quand on colle son lien sur Discord."""
+    metas = [("og:site_name", "CRIT"), ("og:title", titre), ("og:description", description)]
+    if image and image.startswith("https://"):
+        metas += [("og:image", image)]
+    html = "".join(f'<meta property="{cle}" content="{escape(valeur)}">' for cle, valeur in metas)
+    page = (WEB / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(
+        page.replace("<!--partage-->", html + f'<meta name="description" content="{escape(description)}">')
+            .replace("<title>CRIT</title>", f"<title>{escape(titre)}</title>"),
+        headers={
+            "Content-Security-Policy": (
+                "default-src 'self'; img-src 'self' https:; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            ),
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-cache",
+        })
+
+
+async def page_site() -> HTMLResponse:
+    return _page()
+
+
+async def page_oeuvre(c: LeCarnet, media_id: int) -> HTMLResponse:
+    row = await c.db.fetchone(
+        """SELECT m.title, m.year, m.poster_url, AVG(r.rating) AS moyenne, COUNT(*) AS n
+           FROM media m JOIN reviews r ON r.media_id=m.id WHERE m.id=? GROUP BY m.id""", media_id)
+    if row is None:
+        return _page()
+    avis = await c.db.fetchone(
+        """SELECT r.rating, r.comment, u.name FROM reviews r LEFT JOIN users u ON u.user_id=r.user_id
+           WHERE r.media_id=? AND r.comment != '' AND r.spoiler=0 ORDER BY r.updated_at DESC LIMIT 1""", media_id)
+    texte = f"{row['moyenne']:.1f}/10 · {row['n']} note{'s' if row['n'] > 1 else ''}".replace(".", ",")
+    if avis:
+        texte += f"\n« {avis['comment']} » {avis['name'] or 'Membre CRIT'}, {avis['rating']}/10"
+    return _page(row["title"] + (f" ({row['year']})" if row["year"] else ""), texte, row["poster_url"])
+
+
+async def page_membre(c: LeCarnet, cle: str) -> HTMLResponse:
+    for u in await c.db.fetchall("SELECT user_id, name FROM users"):
+        if m.cle_profil(u["user_id"]) == cle:
+            style = await carnet_web.style_profil(c, u["user_id"])
+            n = await c.count_journal(u["user_id"])
+            return _page(style.alias or u["name"] or "Membre CRIT", style.signature or f"{n} note{'s' if n > 1 else ''} sur CRIT.")
+    return _page()
+
+
+class FichiersSite(StaticFiles):
+    """Le code est revérifié à chaque visite (ETag), les médias sont gardés un mois."""
+
+    def file_response(self, full_path, *args, **kwargs):
+        rep = super().file_response(full_path, *args, **kwargs)
+        medias = "medias" in Path(full_path).parts
+        rep.headers["Cache-Control"] = "public, max-age=2592000" if medias else "no-cache"
+        return rep
+
+
+if (WEB / "index.html").is_file():
+    for chemin in ("/", "/index.html", "/explorer", "/carnet", "/carnet/{vue}", "/membres", "/liste/{serveur}/{numero}"):
+        app.add_api_route(chemin, page_site, include_in_schema=False)
+    app.add_api_route("/oeuvre/{media_id}", page_oeuvre, include_in_schema=False)
+    app.add_api_route("/membre/{cle}", page_membre, include_in_schema=False)
+    # En dernier : ce montage prend tout ce que les routes précédentes n'ont pas pris.
+    app.mount("/", FichiersSite(directory=WEB), name="site")

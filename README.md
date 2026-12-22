@@ -35,9 +35,21 @@ Sur raspserver, deux services utilisateur (`deploy/`) : `crit-bot` et `crit-api`
 
 ## API
 
-`https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`) ; le reste de `crit.eigenwe.lt` est gardé pour un futur site, sur la même adresse que l'API. Documentation interactive : `/api/docs`. L’API expose le profil, les notes, les signets, le catalogue et les listes. Un membre peut aussi noter une œuvre avec un jeton qui l’y autorise.
+`https://crit.eigenwe.lt/api/v1/…` (Cloudflare Tunnel → `127.0.0.1:8810`). Documentation interactive : `/api/docs`. L’API expose le profil, les notes, les signets, le catalogue et les listes. Un membre peut aussi noter une œuvre avec un jeton qui l’y autorise.
 
-Chaque requête porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent.
+### Site web
+
+Le site vit dans son propre dépôt, `CRIT-WEB`, placé à côté de celui-ci ; `CRIT_WEB` indique un autre emplacement de son dossier `site`. Sans lui, l’API tourne seule. Depuis la racine de ce dépôt, `python -m api` sert le site à [http://127.0.0.1:8810/](http://127.0.0.1:8810/). Pour utiliser la copie locale, définir `$env:CRIT_BASE = "data/public-local.db"` dans PowerShell avant le lancement.
+
+Le catalogue public `GET /api/v1/catalogue` regroupe toutes les œuvres notées. `GET /api/v1/catalogue/{media_id}` expose les notes, commentaires, indicateurs de spoiler, dates de modification et pseudos, y compris les critiques antérieures à la mise en ligne.
+
+Pour la connexion Discord, ajouter `https://crit.eigenwe.lt/auth/discord/callback` aux redirections OAuth2 de CRIT. Le site utilise `APP_ID` ou `DISCORD_CLIENT_ID`, PKCE S256 et la portée `identify`. Pour une application confidentielle, renseigner `DISCORD_CLIENT_SECRET` côté serveur. Si le domaine change, définir `CRIT_URL` avec l’origine HTTPS et adapter la redirection. Les demandes temporaires sont conservées en mémoire dans un processus unique. Une fois connecté, le site affiche le catalogue et les listes de tous les serveurs accessibles, avec un filtre facultatif par serveur, le journal et les signets du membre. Les notes enregistrées depuis le site vont dans le carnet CRIT.
+
+La session OAuth du site permet de gérer les notes, les signets, les six favoris et les applications liées. Les listes sont partagées à l’échelle d’un serveur. Le propriétaire choisit les types acceptés et les éditeurs. Les permissions réservées au site ne sont pas proposées à l’appairage.
+
+Dans le catalogue, **+ Œuvre** recherche un titre ou un lien auprès des fournisseurs du bot. On peut aussi ouvrir une fiche à partir de son numéro CRIT ou de sa référence de catalogue. Une note peut être préparée avant connexion et doit être confirmée après le retour de Discord.
+
+Chaque requête protégée porte `Authorization: Bearer crit_…`. Une clé de service voit tout ; un jeton de membre voit ses données, celles des membres avec qui il partage un serveur, et les serveurs où il est présent.
 
 **Obtenir un jeton (appairage)**, comme une télé connectée :
 
@@ -60,7 +72,7 @@ Sur le serveur, pour dépanner : `.venv/bin/python -m api jeton creer --membre <
 ## Code
 
 - `core/` — le carnet sans Discord, partagé par le bot et l'API : `schema.py` (schéma versionné et migrations), `db.py` (connexion), `carnet.py` (toutes les requêtes), `acces.py` (comptes, jetons, appairage), `progression.py` (courbe d'XP, titres)
-- `api/` — l'API web (FastAPI) : `app.py` (routes), `modeles.py` (réponses), `auth.py` (contrôle d'accès)
+- `api/` — l'API web (FastAPI) : `app.py` (routes), `modeles.py` (réponses), `carnet_web.py` et `vie_web.py` (routes du site), `auth.py` (contrôle d'accès)
 - `cogs/acces/` — `/appairer`, `/applications` et le message privé des demandes d'accès
 - `tests/` — schéma et migrations, API, appairage, parcours du bot sur une vraie base (`python -m pytest`, dépendances dans `requirements-dev.txt`)
 

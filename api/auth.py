@@ -35,6 +35,11 @@ class Acces:
     def service(self) -> bool:
         return self.user_id is None
 
+    @property
+    def web(self) -> bool:
+        # Marque interne OAuth, absente des permissions demandables par appairage.
+        return not self.service and "session:web" in (self.permissions or "").split()
+
     def exiger(self, permission: Permission) -> None:
         if permission == "reviews:write" and self.service:
             raise HTTPException(403, "Un jeton de membre est requis pour noter.")
